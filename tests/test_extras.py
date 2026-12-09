@@ -158,8 +158,8 @@ def _write_app(tmp_path, url, body):
     )
 
 
-def _cli(tmp_path, *args, **kw):
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "python")}
+def _cli(tmp_path, *args, extra_env=None, **kw):
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "python"), **(extra_env or {})}
     return subprocess.Popen(
         [sys.executable, "-m", "spater", *args],
         cwd=tmp_path,
@@ -171,12 +171,111 @@ def _cli(tmp_path, *args, **kw):
     )
 
 
+def test_cli_version(tmp_path):
+    for flag in ("--version", "-V"):
+        proc = _cli(tmp_path, flag)
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+        assert out.strip() == f"spater {spater.__version__}"
+
+
 def test_cli_inspect(tmp_path, url, client):
     client.enqueue("x", b"", queue="cliq")
     out, err = _cli(tmp_path, "inspect", "queue", "cliq", "--redis", url).communicate(timeout=30)
     assert '"pending": 1' in out, err
+    out, err = _cli(tmp_path, "inspect", "queue", "cliq", "--url", url).communicate(timeout=30)
+    assert '"pending": 1' in out, err
+    out, err = _cli(tmp_path, "inspect", "queue", "cliq", extra_env={"SPATER_URL": url}).communicate(timeout=30)
+    assert '"pending": 1' in out, err
     out, _ = _cli(tmp_path, "inspect", "tasks", "cliq", "pending", "--redis", url).communicate(timeout=30)
     assert '"type": "x"' in out
+
+
+def test_cli_url_and_redis_aliases():
+    from spater.cli import build_parser
+
+    parser = build_parser()
+    for cmd_args in (
+        ["worker", "myapp:app"],
+        ["scheduler", "myapp:app"],
+        ["inspect", "queues"],
+    ):
+        assert parser.parse_args([*cmd_args, "--url", "postgresql://u@h/db"]).url == "postgresql://u@h/db"
+        assert parser.parse_args([*cmd_args, "--redis", "redis://h:6379/1"]).url == "redis://h:6379/1"
+
+
+def test_cli_inspect_argument_validation(tmp_path, capsys):
+    from spater.cli import main
+
+    bad_invocations = [
+        (["queues", "extra"], "usage: spater inspect queues"),
+        (["queue"], "usage: spater inspect queue <queue>"),
+        (["history"], "usage: spater inspect history <queue> [days]"),
+        (["tasks", "default"], "usage: spater inspect tasks <queue> <state>"),
+        (["task", "default"], "usage: spater inspect task <queue> <task-id>"),
+        (["servers", "extra"], "usage: spater inspect servers"),
+        (["schedulers", "extra"], "usage: spater inspect schedulers"),
+        (["groups"], "usage: spater inspect groups <queue>"),
+        (["pause"], "usage: spater inspect pause <queue>"),
+        (["unpause"], "usage: spater inspect unpause <queue>"),
+        (["run", "default"], "usage: spater inspect run <queue> <task-id>"),
+        (["archive", "default"], "usage: spater inspect archive <queue> <task-id>"),
+        (["delete", "default"], "usage: spater inspect delete <queue> <task-id>"),
+        (["cancel"], "usage: spater inspect cancel <task-id>"),
+        (["delete-queue"], "usage: spater inspect delete-queue <queue>"),
+    ]
+    for subargs, expected in bad_invocations:
+        rc = main(["inspect", *subargs])
+        captured = capsys.readouterr()
+        assert rc == 2, subargs
+        assert expected in captured.err
+
+    # Verify subprocess exit code and no traceback on missing args and invalid ValueError inputs.
+    for subargs, expected in (
+        (["inspect", "queue"], "usage: spater inspect queue <queue>"),
+        (["inspect", "tasks", "default"], "usage: spater inspect tasks <queue> <state>"),
+        (["inspect", "history", "default", "notanint", "--url", "memory://cli-bad-days"], "error:"),
+        (["inspect", "tasks", "default", "bogus", "--url", "memory://cli-bad-state"], "error:"),
+    ):
+        proc = _cli(tmp_path, *subargs)
+        _, err = proc.communicate(timeout=30)
+        assert proc.returncode == 2, err
+        assert "Traceback" not in err
+        assert expected in err
+
+
+def test_load_app_friendly_errors(tmp_path, monkeypatch):
+    from spater.cli import load_app
+
+    with pytest.raises(SystemExit) as exc:
+        load_app("myapp.tasks")
+    assert "expected 'module:attribute'" in str(exc.value)
+    assert "myapp.tasks:app" in str(exc.value)
+
+    with pytest.raises(SystemExit) as exc:
+        load_app("definitely_nonexistent_spater_mod_xyz:app")
+    assert "definitely_nonexistent_spater_mod_xyz" in str(exc.value)
+    assert "PYTHONPATH" in str(exc.value)
+
+    (tmp_path / "cli_dummy_mod.py").write_text("not_an_app = 123\n")
+    monkeypatch.chdir(tmp_path)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            load_app("cli_dummy_mod:missing")
+        assert "missing" in str(exc.value)
+        assert "cli_dummy_mod" in str(exc.value)
+
+        with pytest.raises(SystemExit) as exc:
+            load_app("cli_dummy_mod:not_an_app")
+        assert "not an Asynq app" in str(exc.value)
+    finally:
+        sys.modules.pop("cli_dummy_mod", None)
+
+    proc = _cli(tmp_path, "worker", "definitely_nonexistent_spater_mod_xyz:app")
+    _, err = proc.communicate(timeout=30)
+    assert proc.returncode != 0
+    assert "Traceback" not in err
+    assert "PYTHONPATH" in err
 
 
 @pytest.mark.parametrize("processes", [1, 3])

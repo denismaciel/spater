@@ -1466,6 +1466,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -1486,6 +1487,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -1541,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "spater"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1556,12 +1570,11 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
- "pyo3",
- "pyo3-build-config",
- "pyo3-log",
  "rand",
  "redis",
  "rustls",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -1569,6 +1582,21 @@ dependencies = [
  "tokio-util",
  "uuid",
  "webpki-roots",
+]
+
+[[package]]
+name = "spater-py"
+version = "0.7.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "log",
+ "prost-types",
+ "pyo3",
+ "pyo3-build-config",
+ "pyo3-log",
+ "spater",
+ "tokio",
 ]
 
 [[package]]
@@ -2319,3 +2347,9 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

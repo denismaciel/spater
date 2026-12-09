@@ -12,6 +12,8 @@ Requires Python 3.10+ and Redis or Postgres. Prebuilt wheels are published for L
 
 ```sh
 uv add spater
+# or
+pip install spater
 ```
 
 Optional extras:
@@ -57,6 +59,22 @@ spater worker tasks:app -q critical=6 -q default=3 -c 20
 spater worker tasks:app --processes 4     # one worker server per process
 spater scheduler tasks:app                # enqueues @app.periodic tasks
 ```
+
+Pass `--url <broker-url>` to override the app's Redis, Postgres, or `memory://` URL (or set `SPATER_URL` for `spater inspect`).
+
+> **Try it without Redis or Postgres:** pass `memory://quickstart` as the broker URL (for example `Asynq("memory://quickstart")`) to run everything in-process, or run [examples/quickstart.py](examples/quickstart.py).
+
+## Documentation
+
+| Guide | Covers |
+| --- | --- |
+| [Getting Started](docs/getting-started.md) | Installation, first task, workers, and local setup |
+| [Tasks & Workers](docs/tasks-and-workers.md) | Typing, options, retries, middleware, lifespan, groups, and periodic tasks |
+| [Typed DAGs (`spater.flow`)](docs/flows.md) | DAG definitions, validation, retries, durable resumption, and `FlowQueue` |
+| [Backends & Testing](docs/backends.md) | Redis, Postgres transactional enqueue, `memory://`, and virtual time |
+| [CLI & Operations](docs/operations.md) | `spater` CLI (`--url`), inspection, rate limiting, Prometheus, and OpenTelemetry |
+| [Runnable Examples](examples/README.md) | End-to-end scripts you can run locally |
+| [Development & Releases](docs/development.md) | Building from source, test suites, workflow UI, and releases |
 
 ## Typing
 
@@ -175,8 +193,8 @@ inspector.pause_queue("default")
 ```
 
 ```sh
-spater inspect queues
-spater inspect tasks default retry
+spater inspect queues --url redis://localhost:6379/0
+spater inspect tasks default retry --url postgresql://app@localhost/app
 spater inspect cancel <task-id>
 ```
 

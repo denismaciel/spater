@@ -1,3 +1,4 @@
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header, uri::Authority};
 use axum::middleware::{self, Next};
@@ -5,8 +6,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use utoipa::OpenApi;
 
 use crate::bridge::{ApiError, Bridge};
@@ -55,12 +57,59 @@ use crate::model::*;
 )]
 pub struct Api;
 
+static OPENAPI_JSON: LazyLock<Bytes> = LazyLock::new(|| {
+    Bytes::from(serde_json::to_vec(&Api::openapi()).expect("serializing OpenAPI document"))
+});
+
 type Read<T> = Result<Json<T>, ApiError>;
 type Accepted = Result<(StatusCode, Json<LaunchResponse>), ApiError>;
 
+#[derive(Serialize)]
+struct EmptyArgs {}
+
+#[derive(Serialize)]
+struct IdArg<'a> {
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct NameArg<'a> {
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChildrenArgs<'a> {
+    id: &'a str,
+    #[serde(flatten)]
+    query: ChildrenQuery,
+}
+
+#[derive(Serialize)]
+struct LaunchArgs<'a> {
+    name: &'a str,
+    input: Value,
+}
+
+#[derive(Serialize)]
+struct RerunArgs<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<Value>,
+}
+
+async fn openapi_json() -> ([(header::HeaderName, HeaderValue); 1], Bytes) {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        OPENAPI_JSON.clone(),
+    )
+}
+
 pub fn router(bridge: Bridge) -> Router {
     Router::new()
-        .route("/openapi.json", get(async || Json(Api::openapi())))
+        .route("/openapi.json", get(openapi_json))
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/children", get(list_children))
@@ -70,14 +119,6 @@ pub fn router(bridge: Bridge) -> Router {
         .route("/api/v1/workflows/{name}/launch", post(launch_workflow))
         .layer(middleware::from_fn(local_request))
         .with_state(bridge)
-}
-
-fn query_args(query: impl Serialize) -> Value {
-    let mut args = serde_json::to_value(query).expect("serializable query");
-    args.as_object_mut()
-        .expect("query object")
-        .retain(|_, value| !value.is_null());
-    args
 }
 
 #[utoipa::path(get, path="/api/v1/runs", operation_id="listRuns", tag="runs",
@@ -93,13 +134,13 @@ async fn list_runs(State(bridge): State<Bridge>, Query(query): Query<RunQuery>) 
             "Time filters must be finite Unix timestamps".into(),
         ));
     }
-    Ok(Json(bridge.call("list_runs", query_args(query)).await?))
+    Ok(Json(bridge.call("list_runs", &query).await?))
 }
 
 #[utoipa::path(get, path="/api/v1/runs/{id}", operation_id="getRun", tag="runs",
     params(("id"=String, Path)), responses((status=200, body=RunDetail), (status=404, body=ErrorBody)))]
 async fn get_run(State(bridge): State<Bridge>, Path(id): Path<String>) -> Read<RunDetail> {
-    Ok(Json(bridge.call("run", json!({ "id": id })).await?))
+    Ok(Json(bridge.call("run", IdArg { id: &id }).await?))
 }
 
 #[utoipa::path(get, path="/api/v1/runs/{id}/children", operation_id="listChildren", tag="runs",
@@ -110,15 +151,17 @@ async fn list_children(
     Path(id): Path<String>,
     Query(query): Query<ChildrenQuery>,
 ) -> Read<RunPage> {
-    let mut args = query_args(query);
-    args["id"] = Value::String(id);
-    Ok(Json(bridge.call("children", args).await?))
+    Ok(Json(
+        bridge
+            .call("children", ChildrenArgs { id: &id, query })
+            .await?,
+    ))
 }
 
 #[utoipa::path(get, path="/api/v1/workflows", operation_id="listWorkflows", tag="workflows",
     responses((status=200, body=WorkflowList), (status=503, body=ErrorBody)))]
 async fn list_workflows(State(bridge): State<Bridge>) -> Read<WorkflowList> {
-    Ok(Json(bridge.call("workflows", json!({})).await?))
+    Ok(Json(bridge.call("workflows", EmptyArgs {}).await?))
 }
 
 #[utoipa::path(get, path="/api/v1/workflows/{name}", operation_id="getWorkflow", tag="workflows",
@@ -128,7 +171,7 @@ async fn get_workflow(
     Path(name): Path<String>,
 ) -> Read<WorkflowDetail> {
     Ok(Json(
-        bridge.call("workflow", json!({ "name": name })).await?,
+        bridge.call("workflow", NameArg { name: &name }).await?,
     ))
 }
 
@@ -142,7 +185,13 @@ async fn launch_workflow(
     Json(req): Json<LaunchRequest>,
 ) -> Accepted {
     let result = bridge
-        .call("launch", json!({ "name": name, "input": req.input }))
+        .call(
+            "launch",
+            LaunchArgs {
+                name: &name,
+                input: req.input,
+            },
+        )
         .await?;
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
@@ -156,11 +205,11 @@ async fn rerun(
     Path(id): Path<String>,
     Json(req): Json<RerunRequest>,
 ) -> Accepted {
-    let args = match req {
-        RerunRequest::Edited(edited) => json!({"id": id, "input": edited.input}),
-        RerunRequest::Saved(_) => json!({"id": id}),
+    let input = match req {
+        RerunRequest::Edited(edited) => Some(edited.input),
+        RerunRequest::Saved(_) => None,
     };
-    let result = bridge.call("rerun", args).await?;
+    let result = bridge.call("rerun", RerunArgs { id: &id, input }).await?;
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
@@ -184,7 +233,10 @@ async fn local_request(request: Request, next: Next) -> Response {
         return ApiError(StatusCode::FORBIDDEN, "A loopback Host is required".into())
             .into_response();
     };
-    if request.method() == Method::POST {
+    if !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
         let bad_origin = request.headers().get(header::ORIGIN).is_some_and(|value| {
             value
                 .to_str()

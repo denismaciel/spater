@@ -158,15 +158,23 @@ pub struct WorkflowDetail {
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub struct RunQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rerun_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
     /// Earliest start time, in Unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<f64>,
     /// Latest start time, in Unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
 
@@ -174,9 +182,13 @@ pub struct RunQuery {
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub struct ChildrenQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
 
@@ -186,6 +198,7 @@ pub struct InputField {
     pub kind: String,
     pub required: bool,
 }
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
@@ -198,6 +211,7 @@ pub enum RerunRequest {
     Edited(LaunchRequest),
     Saved(SavedInput),
 }
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SavedInput {}

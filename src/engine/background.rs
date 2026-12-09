@@ -4,19 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{apply, Event, Shared, SyncRequest, ERR_LEASE_EXPIRED};
-use crate::base::pb;
-
-fn ts(t: DateTime<Utc>) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: t.timestamp(),
-        nanos: t.timestamp_subsec_nanos() as i32,
-    }
-}
+use super::{apply, Event, Shared, SyncRequest, WorkerSnapshot, ERR_LEASE_EXPIRED};
+use crate::base::{pb, proto_timestamp};
 
 /// Runs `tick` immediately and then every `every` until cancelled.
 async fn every<F, Fut>(stop: &CancellationToken, every: Duration, mut tick: F)
@@ -26,10 +19,12 @@ where
 {
     loop {
         tokio::select! {
+            biased;
             _ = stop.cancelled() => return,
             _ = tick() => {}
         }
         tokio::select! {
+            biased;
             _ = stop.cancelled() => return,
             _ = tokio::time::sleep(every) => {}
         }
@@ -66,11 +61,11 @@ async fn beat(shared: &Shared) {
             .collect(),
         strict_priority: c.strict_priority,
         status: shared.status().as_str().to_string(),
-        start_time: Some(ts(shared.started)),
+        start_time: Some(proto_timestamp(shared.started)),
         active_worker_count: workers.len() as i32,
     };
     let mut infos = Vec::with_capacity(workers.len());
-    let mut ids_by_queue: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut by_queue: HashMap<&str, (Vec<String>, Vec<&WorkerSnapshot>)> = HashMap::new();
     for w in &workers {
         infos.push(pb::WorkerInfo {
             host: c.host.clone(),
@@ -80,14 +75,13 @@ async fn beat(shared: &Shared) {
             task_type: w.msg.r#type.clone(),
             task_payload: w.msg.payload.clone(),
             queue: w.msg.queue.clone(),
-            start_time: Some(ts(w.started)),
-            deadline: Some(ts(w.deadline)),
+            start_time: Some(proto_timestamp(w.started)),
+            deadline: Some(proto_timestamp(w.deadline)),
         });
         if w.lease.is_valid() {
-            ids_by_queue
-                .entry(&w.msg.queue)
-                .or_default()
-                .push(w.msg.id.clone());
+            let entry = by_queue.entry(&w.msg.queue).or_default();
+            entry.0.push(w.msg.id.clone());
+            entry.1.push(w);
         }
     }
     // TTL of two intervals: survives one missed beat, expires soon after a crash.
@@ -98,14 +92,14 @@ async fn beat(shared: &Shared) {
     {
         wlog!(error, "failed to write server state: {e}");
     }
-    for (qname, ids) in ids_by_queue {
+    for (qname, (ids, queue_workers)) in by_queue {
         match shared
             .rdb
             .extend_lease(qname, &ids, shared.cfg.lease_duration)
             .await
         {
             Ok(expires_at) => {
-                for w in workers.iter().filter(|w| w.msg.queue == qname) {
+                for w in queue_workers {
                     if !w.lease.extend(expires_at) {
                         wlog!(warn, "lease reset failed for task id={}", w.msg.id);
                     }
@@ -141,8 +135,11 @@ pub async fn recoverer(shared: Arc<Shared>, stop: CancellationToken) {
         match shared.rdb.list_lease_expired(cutoff, &queues).await {
             Ok(msgs) => {
                 for msg in msgs {
+                    let msg = Arc::new(msg);
                     wlog!(warn, "recovering task id={} with expired lease", msg.id);
-                    let outcome = shared.decide_failure(&msg, ERR_LEASE_EXPIRED).await;
+                    let outcome = shared
+                        .decide_failure(Arc::clone(&msg), ERR_LEASE_EXPIRED)
+                        .await;
                     if let Err(e) = apply(&shared.rdb, &msg, &outcome, Some(cutoff)).await {
                         wlog!(warn, "recoverer: could not recover task id={}: {e}", msg.id);
                     }
@@ -174,11 +171,20 @@ pub async fn syncer(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            biased;
             _ = stop.cancelled() => {
                 while let Ok(r) = rx.try_recv() {
                     pending.push(r);
                 }
                 for r in pending {
+                    if Utc::now() > r.deadline {
+                        wlog!(
+                            warn,
+                            "giving up syncing task id={} on shutdown: lease expired",
+                            r.msg.id
+                        );
+                        continue;
+                    }
                     if let Err(e) = apply(&shared.rdb, &r.msg, &r.outcome, None).await {
                         wlog!(error, "could not sync task id={} on shutdown: {e}", r.msg.id);
                     }
@@ -208,12 +214,14 @@ pub async fn syncer(
 pub async fn subscriber(shared: Arc<Shared>, stop: CancellationToken) {
     loop {
         let mut ids = tokio::select! {
+            biased;
             _ = stop.cancelled() => return,
             r = shared.rdb.subscribe_cancellations() => match r {
                 Ok(ps) => ps,
                 Err(e) => {
                     wlog!(error, "cannot subscribe to cancelation channel: {e}");
                     tokio::select! {
+                        biased;
                         _ = stop.cancelled() => return,
                         _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                     }
@@ -222,6 +230,7 @@ pub async fn subscriber(shared: Arc<Shared>, stop: CancellationToken) {
         };
         loop {
             tokio::select! {
+                biased;
                 _ = stop.cancelled() => return,
                 id = ids.next() => match id {
                     Some(id) => shared.cancel_task(&id),
@@ -275,6 +284,7 @@ pub async fn aggregator(shared: Arc<Shared>, stop: CancellationToken) {
     };
     loop {
         tokio::select! {
+            biased;
             _ = stop.cancelled() => return,
             _ = async {
                 for q in &queues {
@@ -285,6 +295,7 @@ pub async fn aggregator(shared: Arc<Shared>, stop: CancellationToken) {
             } => {}
         }
         tokio::select! {
+            biased;
             _ = stop.cancelled() => return,
             _ = tokio::time::sleep(interval) => {}
             _ = advanced() => {}

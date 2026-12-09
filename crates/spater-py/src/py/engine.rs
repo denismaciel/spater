@@ -5,17 +5,16 @@ use std::time::Duration;
 use chrono::Utc;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{IntoPyDict, PyDict, PyList};
 use pyo3::IntoPyObjectExt;
 
-use crate::aio::future_into_py;
-use crate::base::TaskMessage;
-use crate::engine::{
+use super::aio::future_into_py;
+use super::base::PyTaskMessage;
+use super::{future_rdb, non_negative_secs, resolve_rdb, PyBackend};
+use spater::base::TaskMessage;
+use spater::engine::{
     default_retry_delay, Config, DefaultPolicy, Engine, Event, FailurePolicy, Outcome,
 };
-use crate::py_base::PyTaskMessage;
-use crate::py_client::{resolve_rdb, PyBackend};
-use crate::py_errors::rdb_err;
 
 /// Calls `policy(retried, error, msg) -> (delay_seconds, is_failure)` for
 /// failures the engine records without Python's help (lease recovery,
@@ -29,7 +28,11 @@ impl FailurePolicy for PyPolicy {
             self.0.call1(py, (msg.retried, err, m))?.extract(py)
         });
         match res {
-            Ok((secs, is_failure)) => (Duration::from_secs_f64(secs.max(0.0)), is_failure),
+            Ok((secs, is_failure)) => (
+                Duration::try_from_secs_f64(secs.max(0.0))
+                    .unwrap_or_else(|_| default_retry_delay(msg.retried)),
+                is_failure,
+            ),
             Err(e) => {
                 log::error!(target: "spater.worker", "failure policy raised: {e}; using default");
                 (default_retry_delay(msg.retried), true)
@@ -41,21 +44,28 @@ impl FailurePolicy for PyPolicy {
 struct Events(Vec<Event>);
 
 impl<'py> IntoPyObject<'py> for Events {
-    type Target = PyAny;
-    type Output = Bound<'py, PyAny>;
+    type Target = PyList;
+    type Output = Bound<'py, PyList>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        let out = PyList::empty(py);
+        let mut items = Vec::with_capacity(self.0.len());
         for ev in self.0 {
             let item = match ev {
                 Event::Job {
                     exec,
                     msg,
                     deadline,
-                } => ("job", exec, PyTaskMessage::from(msg), deadline).into_bound_py_any(py)?,
+                } => (
+                    pyo3::intern!(py, "job"),
+                    exec,
+                    PyTaskMessage::from(msg),
+                    deadline,
+                )
+                    .into_bound_py_any(py)?,
                 Event::Cancel { exec, id, reason } => {
-                    ("cancel", exec, id, reason.as_str()).into_bound_py_any(py)?
+                    (pyo3::intern!(py, "cancel"), exec, id, reason.as_str())
+                        .into_bound_py_any(py)?
                 }
                 Event::Aggregate {
                     queue,
@@ -63,21 +73,17 @@ impl<'py> IntoPyObject<'py> for Events {
                     set_id,
                     msgs,
                 } => {
-                    let msgs: Vec<PyTaskMessage> = msgs.into_iter().map(Into::into).collect();
-                    ("aggregate", queue, group, set_id, msgs).into_bound_py_any(py)?
+                    let msgs = PyList::new(py, msgs.into_iter().map(PyTaskMessage::from))?;
+                    (pyo3::intern!(py, "aggregate"), queue, group, set_id, msgs)
+                        .into_bound_py_any(py)?
                 }
-                Event::Health(err) => ("health", err).into_bound_py_any(py)?,
-                Event::Closed => ("closed",).into_bound_py_any(py)?,
+                Event::Health(err) => (pyo3::intern!(py, "health"), err).into_bound_py_any(py)?,
+                Event::Closed => (pyo3::intern!(py, "closed"),).into_bound_py_any(py)?,
             };
-            out.append(item)?;
+            items.push(item);
         }
-        Ok(out.into_any())
+        PyList::new(py, items)
     }
-}
-
-fn secs(v: f64, name: &str) -> PyResult<Duration> {
-    Duration::try_from_secs_f64(v)
-        .map_err(|_| PyValueError::new_err(format!("{name} must be >= 0")))
 }
 
 /// The Rust worker engine. Python drives it: start it, pull events, ack
@@ -153,7 +159,7 @@ impl PyEngine {
         if let Some(q) = queues {
             let mut q: Vec<(String, u32)> = q.into_iter().filter(|(_, w)| *w > 0).collect();
             for (name, _) in &q {
-                crate::base::validate_queue_name(name).map_err(PyValueError::new_err)?;
+                spater::base::validate_queue_name(name).map_err(PyValueError::new_err)?;
             }
             if q.is_empty() {
                 q = Config::default().queues;
@@ -162,23 +168,24 @@ impl PyEngine {
             cfg.queues = q;
         }
         cfg.strict_priority = strict_priority;
-        cfg.task_check_interval = secs(task_check_interval, "task_check_interval")?;
+        cfg.task_check_interval = non_negative_secs(task_check_interval, "task_check_interval")?;
         cfg.delayed_task_check_interval =
-            secs(delayed_task_check_interval, "delayed_task_check_interval")?;
-        cfg.shutdown_timeout = secs(shutdown_timeout, "shutdown_timeout")?;
-        cfg.health_check_interval = secs(health_check_interval, "health_check_interval")?;
-        cfg.heartbeat_interval = secs(heartbeat_interval, "heartbeat_interval")?;
-        cfg.lease_duration = secs(lease_duration, "lease_duration")?;
-        cfg.recoverer_interval = secs(recoverer_interval, "recoverer_interval")?;
-        cfg.recoverer_skew = secs(recoverer_skew, "recoverer_skew")?;
-        cfg.janitor_interval = secs(janitor_interval, "janitor_interval")?;
+            non_negative_secs(delayed_task_check_interval, "delayed_task_check_interval")?;
+        cfg.shutdown_timeout = non_negative_secs(shutdown_timeout, "shutdown_timeout")?;
+        cfg.health_check_interval =
+            non_negative_secs(health_check_interval, "health_check_interval")?;
+        cfg.heartbeat_interval = non_negative_secs(heartbeat_interval, "heartbeat_interval")?;
+        cfg.lease_duration = non_negative_secs(lease_duration, "lease_duration")?;
+        cfg.recoverer_interval = non_negative_secs(recoverer_interval, "recoverer_interval")?;
+        cfg.recoverer_skew = non_negative_secs(recoverer_skew, "recoverer_skew")?;
+        cfg.janitor_interval = non_negative_secs(janitor_interval, "janitor_interval")?;
         cfg.janitor_batch_size = janitor_batch_size.max(1);
-        cfg.sync_interval = secs(sync_interval, "sync_interval")?;
-        cfg.cancel_grace = secs(cancel_grace, "cancel_grace")?;
+        cfg.sync_interval = non_negative_secs(sync_interval, "sync_interval")?;
+        cfg.cancel_grace = non_negative_secs(cancel_grace, "cancel_grace")?;
         cfg.group.enabled = group_aggregation;
-        cfg.group.grace_period =
-            secs(group_grace_period, "group_grace_period")?.max(Duration::from_secs(1));
-        cfg.group.max_delay = secs(group_max_delay, "group_max_delay")?;
+        cfg.group.grace_period = non_negative_secs(group_grace_period, "group_grace_period")?
+            .max(Duration::from_secs(1));
+        cfg.group.max_delay = non_negative_secs(group_max_delay, "group_max_delay")?;
         cfg.group.max_size = group_max_size;
 
         let rdb = resolve_rdb(py, url, pool_size, _backend)?;
@@ -193,7 +200,7 @@ impl PyEngine {
 
     fn _astart<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let engine = self.engine.clone();
-        future_into_py(py, async move { engine.start().await.map_err(rdb_err) })
+        future_rdb(py, async move { engine.start().await })
     }
 
     /// Resolves to a list of event tuples, or None once the engine closed.
@@ -225,11 +232,16 @@ impl PyEngine {
             "archive" => Outcome::Archive {
                 err: error.to_string(),
             },
-            "retry" => Outcome::Retry {
-                err: error.to_string(),
-                retry_at: Utc::now() + secs(retry_in, "retry_in")?,
-                is_failure,
-            },
+            "retry" => {
+                let delay = non_negative_secs(retry_in, "retry_in")?;
+                let delta = chrono::Duration::from_std(delay)
+                    .map_err(|_| PyValueError::new_err("retry_in is too large"))?;
+                Outcome::Retry {
+                    err: error.to_string(),
+                    retry_at: Utc::now() + delta,
+                    is_failure,
+                }
+            }
             other => return Err(PyValueError::new_err(format!("unknown ack kind {other:?}"))),
         };
         Ok(self.engine.shared.ack(exec, outcome))
@@ -243,10 +255,8 @@ impl PyEngine {
         data: Vec<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let rdb = self.engine.shared.rdb.clone();
-        future_into_py(py, async move {
-            rdb.write_result(&queue, &task_id, &data)
-                .await
-                .map_err(rdb_err)?;
+        future_rdb(py, async move {
+            rdb.write_result(&queue, &task_id, &data).await?;
             Ok(data.len())
         })
     }
@@ -260,10 +270,8 @@ impl PyEngine {
         set_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let rdb = self.engine.shared.rdb.clone();
-        future_into_py(py, async move {
-            rdb.delete_aggregation_set(&queue, &group, &set_id)
-                .await
-                .map_err(rdb_err)
+        future_rdb(py, async move {
+            rdb.delete_aggregation_set(&queue, &group, &set_id).await
         })
     }
 
@@ -285,13 +293,13 @@ impl PyEngine {
     }
 
     #[getter]
-    fn server_id(&self) -> String {
-        self.engine.shared.cfg.server_id.clone()
+    fn server_id(&self) -> &str {
+        &self.engine.shared.cfg.server_id
     }
 
     #[getter]
-    fn host(&self) -> String {
-        self.engine.shared.cfg.host.clone()
+    fn host(&self) -> &str {
+        &self.engine.shared.cfg.host
     }
 
     #[getter]
@@ -305,8 +313,14 @@ impl PyEngine {
     }
 
     #[getter]
-    fn queues(&self) -> HashMap<String, u32> {
-        self.engine.shared.cfg.queues.iter().cloned().collect()
+    fn queues<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.engine
+            .shared
+            .cfg
+            .queues
+            .iter()
+            .map(|(name, weight)| (name.as_str(), *weight))
+            .into_py_dict(py)
     }
 
     #[getter]

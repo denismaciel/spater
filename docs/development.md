@@ -14,7 +14,7 @@ Use `uv` 0.12.4 (`uv sync --locked`) for development and builds; the Nix shell p
 
 ```sh
 make dev            # build the Rust extension into .venv (editable)
-make check          # mypy, stubtest, clippy, rustfmt, ruff, ty
+make check          # mypy, stubtest, clippy, rustfmt, ruff, ty, md-orphans
 make test           # cargo test + pytest (spawns Redis and Postgres; Go interop needs go)
 make test-ft        # pytest on free-threaded Python 3.14t in .venv-ft; fails if GIL turns on
 make build          # uv build --no-sources
@@ -78,7 +78,7 @@ npm --prefix ops/web run test:e2e
 Each GitHub release includes `SHA256SUMS` and an `index.html` flat package index with hashed wheel links:
 
 ```sh
-uv pip install --no-index --find-links 'https://github.com/denismaciel/spater/releases/download/v0.6.1/index.html' 'spater==0.6.1'
+uv pip install --no-index --find-links 'https://github.com/denismaciel/spater/releases/download/v0.7.0/index.html' 'spater==0.7.0'
 ```
 
 Note: the distribution, Python import, and CLI are `spater` (legacy aliases were removed). Existing PostgreSQL storage identifiers (`pyasynq_tasks`) remain unchanged so upgrades preserve queued tasks.

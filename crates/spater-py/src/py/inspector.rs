@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,14 +6,13 @@ use std::time::Duration;
 use chrono::{DateTime, TimeZone, Utc};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{IntoPyDict, PyDict};
 
-use crate::aio::future_into_py;
-use crate::base::{pb, TaskState};
-use crate::py_client::{resolve_rdb, PyBackend, PyTaskInfo};
-use crate::py_errors::rdb_err;
-use crate::rdb::inspect::{DailyStats, QueueStats, ServerDetail};
-use crate::rdb::Rdb;
-use crate::runtime;
+use super::client::PyTaskInfo;
+use super::{block_rdb, future_rdb, resolve_rdb, PyBackend};
+use spater::base::{pb, TaskState};
+use spater::rdb::inspect::{DailyStats, QueueStats, ServerDetail};
+use spater::rdb::Rdb;
 
 fn ts(t: &Option<prost_types::Timestamp>) -> Option<DateTime<Utc>> {
     t.as_ref()
@@ -234,34 +234,26 @@ impl PyInspector {
     }
 
     fn queues(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        runtime::block_on(py, self.rdb.all_queues()).map_err(rdb_err)
+        block_rdb(py, self.rdb.all_queues())
     }
 
     fn get_queue_info(&self, py: Python<'_>, queue: &str) -> PyResult<PyQueueInfo> {
-        Ok(runtime::block_on(py, self.rdb.current_stats(queue))
-            .map_err(rdb_err)?
-            .into())
+        Ok(block_rdb(py, self.rdb.current_stats(queue))?.into())
     }
 
     #[pyo3(signature = (queue, days = 7))]
     fn history(&self, py: Python<'_>, queue: &str, days: usize) -> PyResult<Vec<PyDailyStats>> {
-        let stats =
-            runtime::block_on(py, self.rdb.historical_stats(queue, days)).map_err(rdb_err)?;
+        let stats = block_rdb(py, self.rdb.historical_stats(queue, days))?;
         Ok(stats.into_iter().map(Into::into).collect())
     }
 
     /// `{group: size}` for the queue's groups.
-    fn groups(&self, py: Python<'_>, queue: &str) -> PyResult<HashMap<String, i64>> {
-        Ok(runtime::block_on(py, self.rdb.group_stats(queue))
-            .map_err(rdb_err)?
-            .into_iter()
-            .collect())
+    fn groups<'py>(&self, py: Python<'py>, queue: &str) -> PyResult<Bound<'py, PyDict>> {
+        block_rdb(py, self.rdb.group_stats(queue))?.into_py_dict(py)
     }
 
     fn get_task_info(&self, py: Python<'_>, queue: &str, task_id: &str) -> PyResult<PyTaskInfo> {
-        runtime::block_on(py, self.rdb.get_task_info(queue, task_id))
-            .map(PyTaskInfo)
-            .map_err(rdb_err)
+        block_rdb(py, self.rdb.get_task_info(queue, task_id)).map(PyTaskInfo)
     }
 
     fn _aget_task_info<'py>(
@@ -271,11 +263,8 @@ impl PyInspector {
         task_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let rdb = self.rdb.clone();
-        future_into_py(py, async move {
-            rdb.get_task_info(&queue, &task_id)
-                .await
-                .map(PyTaskInfo)
-                .map_err(rdb_err)
+        future_rdb(py, async move {
+            rdb.get_task_info(&queue, &task_id).await.map(PyTaskInfo)
         })
     }
 
@@ -292,21 +281,20 @@ impl PyInspector {
         size: usize,
     ) -> PyResult<Vec<PyTaskInfo>> {
         let (st, page) = (self::state(state)?, page_index(page)?);
-        let tasks = runtime::block_on(py, self.rdb.list_tasks(queue, st, group, page, size))
-            .map_err(rdb_err)?;
+        let tasks = block_rdb(py, self.rdb.list_tasks(queue, st, group, page, size))?;
         Ok(tasks.into_iter().map(PyTaskInfo).collect())
     }
 
     fn delete_task(&self, py: Python<'_>, queue: &str, task_id: &str) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.delete_task(queue, task_id)).map_err(rdb_err)
+        block_rdb(py, self.rdb.delete_task(queue, task_id))
     }
 
     fn run_task(&self, py: Python<'_>, queue: &str, task_id: &str) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.run_task(queue, task_id)).map_err(rdb_err)
+        block_rdb(py, self.rdb.run_task(queue, task_id))
     }
 
     fn archive_task(&self, py: Python<'_>, queue: &str, task_id: &str) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.archive_task(queue, task_id)).map_err(rdb_err)
+        block_rdb(py, self.rdb.archive_task(queue, task_id))
     }
 
     fn update_task_payload(
@@ -314,10 +302,9 @@ impl PyInspector {
         py: Python<'_>,
         queue: &str,
         task_id: &str,
-        payload: Vec<u8>,
+        payload: Cow<'_, [u8]>,
     ) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.update_task_payload(queue, task_id, &payload))
-            .map_err(rdb_err)
+        block_rdb(py, self.rdb.update_task_payload(queue, task_id, &payload))
     }
 
     #[pyo3(signature = (queue, state, *, group = None))]
@@ -329,7 +316,7 @@ impl PyInspector {
         group: Option<&str>,
     ) -> PyResult<i64> {
         let st = self::state(state)?;
-        runtime::block_on(py, self.rdb.delete_all(queue, st, group)).map_err(rdb_err)
+        block_rdb(py, self.rdb.delete_all(queue, st, group))
     }
 
     #[pyo3(signature = (queue, state, *, group = None))]
@@ -341,7 +328,7 @@ impl PyInspector {
         group: Option<&str>,
     ) -> PyResult<i64> {
         let st = self::state(state)?;
-        runtime::block_on(py, self.rdb.run_all(queue, st, group)).map_err(rdb_err)
+        block_rdb(py, self.rdb.run_all(queue, st, group))
     }
 
     #[pyo3(signature = (queue, state, *, group = None))]
@@ -353,34 +340,34 @@ impl PyInspector {
         group: Option<&str>,
     ) -> PyResult<i64> {
         let st = self::state(state)?;
-        runtime::block_on(py, self.rdb.archive_all(queue, st, group)).map_err(rdb_err)
+        block_rdb(py, self.rdb.archive_all(queue, st, group))
     }
 
     /// Asks whichever worker runs the task to cancel it (best effort).
     fn cancel_processing(&self, py: Python<'_>, task_id: &str) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.publish_cancelation(task_id)).map_err(rdb_err)
+        block_rdb(py, self.rdb.publish_cancelation(task_id))
     }
 
     #[pyo3(signature = (queue, *, force = false))]
     fn delete_queue(&self, py: Python<'_>, queue: &str, force: bool) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.remove_queue(queue, force)).map_err(rdb_err)
+        block_rdb(py, self.rdb.remove_queue(queue, force))
     }
 
     fn pause_queue(&self, py: Python<'_>, queue: &str) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.pause(queue)).map_err(rdb_err)
+        block_rdb(py, self.rdb.pause(queue))
     }
 
     fn unpause_queue(&self, py: Python<'_>, queue: &str) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.unpause(queue)).map_err(rdb_err)
+        block_rdb(py, self.rdb.unpause(queue))
     }
 
     fn servers(&self, py: Python<'_>) -> PyResult<Vec<PyServerInfo>> {
-        let servers = runtime::block_on(py, self.rdb.list_servers()).map_err(rdb_err)?;
+        let servers = block_rdb(py, self.rdb.list_servers())?;
         servers.into_iter().map(|s| server_info(py, s)).collect()
     }
 
     fn scheduler_entries(&self, py: Python<'_>) -> PyResult<Vec<PySchedulerEntry>> {
-        let entries = runtime::block_on(py, self.rdb.list_scheduler_entries()).map_err(rdb_err)?;
+        let entries = block_rdb(py, self.rdb.list_scheduler_entries())?;
         Ok(entries.into_iter().map(Into::into).collect())
     }
 
@@ -393,11 +380,10 @@ impl PyInspector {
         size: usize,
     ) -> PyResult<Vec<PySchedulerEnqueueEvent>> {
         let page = page_index(page)?;
-        let events = runtime::block_on(
+        let events = block_rdb(
             py,
             self.rdb.list_scheduler_enqueue_events(entry_id, page, size),
-        )
-        .map_err(rdb_err)?;
+        )?;
         Ok(events
             .into_iter()
             .map(|e| PySchedulerEnqueueEvent {

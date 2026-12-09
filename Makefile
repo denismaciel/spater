@@ -7,7 +7,7 @@ dev:
 	uv sync --locked
 
 test: dev
-	cargo test --locked
+	cargo test --workspace --locked
 	uv run --no-sync pytest -q
 
 # The suite on free-threaded CPython in .venv-ft; it fails if the GIL turns
@@ -23,11 +23,12 @@ test-ft:
 # cargo prefers subcommands in ~/.cargo/bin (rustup) over PATH, so call the
 # dev shell's binaries directly to stay on the flake's toolchain.
 lint: typecheck
-	cargo-clippy clippy --locked --all-targets -- -D warnings
+	cargo-clippy clippy --workspace --locked --all-targets -- -D warnings
 	cargo-fmt --check
 	uv run --no-sync ruff check python tests build_backend.py scripts
 	uv run --no-sync ruff format --check python tests build_backend.py scripts
 	uv run --no-sync ty check
+	md-orphans --reachable
 
 # mypy --strict over the package and tests/typing; stubtest keeps _core.pyi
 # in sync with the compiled extension.

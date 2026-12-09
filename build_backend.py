@@ -62,6 +62,8 @@ def _native():
         else:
             env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C target-feature=-crt-static"
     command = ["cargo", "build", "--locked", "--release", "--lib", "--message-format=json-render-diagnostics"]
+    if config.get("cargo-package"):
+        command += ["-p", config["cargo-package"]]
     if config.get("cargo-features"):
         command += ["--features", ",".join(config["cargo-features"])]
     result = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, check=True)

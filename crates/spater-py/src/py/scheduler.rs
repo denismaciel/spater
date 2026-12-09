@@ -1,18 +1,15 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::aio::future_into_py;
-use crate::py_base::Secs;
-use crate::py_client::{enqueue_request, resolve_rdb, PyBackend, PyTaskInfo};
-use crate::py_errors::rdb_err;
-use crate::scheduler::{PostEnqueue, Scheduler};
+use super::client::{enqueue_options, PyTaskInfo};
+use super::{future_rdb, positive_secs_f64, resolve_rdb, PyBackend, Secs};
+use spater::scheduler::{PostEnqueue, Scheduler};
 
 /// Enqueues tasks periodically. Entries are visible to asynq's Inspector
 /// and asynqmon; run one scheduler per set of entries.
@@ -44,14 +41,11 @@ impl PyScheduler {
         _backend: Option<PyRef<'_, PyBackend>>,
     ) -> PyResult<Self> {
         let tz = Tz::from_str(location).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let heartbeat = Duration::try_from_secs_f64(heartbeat_interval)
-            .ok()
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| PyValueError::new_err("heartbeat_interval must be > 0"))?;
+        let heartbeat = positive_secs_f64(heartbeat_interval, "heartbeat_interval")?;
         let rdb = resolve_rdb(py, url, pool_size, _backend)?;
         let cb: Option<PostEnqueue> = post_enqueue.map(|f| {
             Arc::new(
-                move |entry_id: &str, res: Result<&crate::client::TaskInfo, String>| {
+                move |entry_id: &str, res: Result<&spater::client::TaskInfo, String>| {
                     Python::attach(|py| {
                         let (info, err) = match res {
                             Ok(i) => (Some(PyTaskInfo(i.clone())), None),
@@ -70,8 +64,8 @@ impl PyScheduler {
     }
 
     #[getter]
-    fn id(&self) -> String {
-        self.inner.id.clone()
+    fn id(&self) -> &str {
+        &self.inner.id
     }
 
     /// Registers a periodic task; returns the entry id. Options are the
@@ -85,7 +79,7 @@ impl PyScheduler {
     fn register(
         &self,
         cronspec: &str,
-        task_type: String,
+        task_type: &str,
         payload: Option<Vec<u8>>,
         queue: Option<String>,
         max_retry: Option<i32>,
@@ -97,23 +91,12 @@ impl PyScheduler {
         group: Option<String>,
         headers: Option<HashMap<String, String>>,
     ) -> PyResult<String> {
-        let req = enqueue_request(
-            task_type.clone(),
-            payload.clone(),
-            queue,
-            max_retry,
-            task_id,
-            timeout,
-            deadline,
-            unique,
-            None,
-            None,
-            retention,
-            group,
+        let opts = enqueue_options(
+            queue, max_retry, task_id, timeout, deadline, unique, None, None, retention, group,
             headers,
         )?;
         self.inner
-            .register(cronspec, &task_type, payload.unwrap_or_default(), req.opts)
+            .register(cronspec, task_type, payload.unwrap_or_default(), opts)
             .map_err(PyValueError::new_err)
     }
 
@@ -123,7 +106,7 @@ impl PyScheduler {
 
     fn _arun<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        future_into_py(py, async move { inner.run().await.map_err(rdb_err) })
+        future_rdb(py, async move { inner.run().await })
     }
 
     fn shutdown(&self) {

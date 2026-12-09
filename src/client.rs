@@ -46,6 +46,11 @@ fn invalid(msg: &str) -> Error {
     Error::InvalidArgument(msg.to_string())
 }
 
+fn ceil_secs(d: Duration) -> i64 {
+    let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
 /// asynq stores durations as whole seconds, where 0 means unset. Zero stays
 /// zero, other values round up, and values under a second are rejected
 /// rather than silently truncated to "unset".
@@ -56,31 +61,26 @@ fn whole_secs(d: Option<Duration>, name: &str) -> Result<i64, Error> {
         Some(d) if d < Duration::from_secs(1) => Err(Error::InvalidArgument(format!(
             "{name} cannot be less than 1s (asynq stores whole seconds)"
         ))),
-        Some(d) => Ok(d.as_secs_f64().ceil() as i64),
+        Some(d) => Ok(ceil_secs(d)),
     }
 }
 
-/// Builds the message the way Go's `EnqueueContext` does, including its
-/// defaults: 25 retries, and a 30 minute timeout if neither timeout nor
-/// deadline is set.
-pub fn build_message(
-    task_type: &str,
-    payload: Option<&[u8]>,
-    opts: &EnqueueOptions,
-) -> Result<TaskMessage, Error> {
+struct ValidatedTiming {
+    timeout: i64,
+    retention: i64,
+    deadline: i64,
+}
+
+fn validate_and_timing(task_type: &str, opts: &EnqueueOptions) -> Result<ValidatedTiming, Error> {
     if task_type.trim().is_empty() {
         return Err(invalid("task typename cannot be empty"));
     }
-    let queue = opts
-        .queue
-        .clone()
-        .unwrap_or_else(|| base::DEFAULT_QUEUE_NAME.to_string());
-    base::validate_queue_name(&queue).map_err(invalid)?;
-    let id = match &opts.task_id {
-        Some(id) if id.trim().is_empty() => return Err(invalid("task ID cannot be empty")),
-        Some(id) => id.clone(),
-        None => uuid::Uuid::new_v4().to_string(),
-    };
+    if let Some(q) = &opts.queue {
+        base::validate_queue_name(q).map_err(invalid)?;
+    }
+    if matches!(&opts.task_id, Some(id) if id.trim().is_empty()) {
+        return Err(invalid("task ID cannot be empty"));
+    }
     if matches!(&opts.group, Some(g) if g.trim().is_empty()) {
         return Err(invalid("group key cannot be empty"));
     }
@@ -93,6 +93,35 @@ pub fn build_message(
     if timeout.is_none() && deadline.is_none() {
         timeout = Some(DEFAULT_TIMEOUT);
     }
+    Ok(ValidatedTiming {
+        timeout: whole_secs(timeout, "timeout")?,
+        retention: whole_secs(opts.retention, "retention")?,
+        deadline: deadline.map_or(0, |d| d.timestamp()),
+    })
+}
+
+/// Validates task type and options without allocating a `TaskMessage` or UUID.
+pub fn validate_options(task_type: &str, opts: &EnqueueOptions) -> Result<(), Error> {
+    validate_and_timing(task_type, opts).map(|_| ())
+}
+
+/// Builds the message the way Go's `EnqueueContext` does, including its
+/// defaults: 25 retries, and a 30 minute timeout if neither timeout nor
+/// deadline is set.
+pub fn build_message(
+    task_type: &str,
+    payload: Option<&[u8]>,
+    opts: &EnqueueOptions,
+) -> Result<TaskMessage, Error> {
+    let timing = validate_and_timing(task_type, opts)?;
+    let queue = opts
+        .queue
+        .clone()
+        .unwrap_or_else(|| base::DEFAULT_QUEUE_NAME.to_string());
+    let id = match &opts.task_id {
+        Some(id) => id.clone(),
+        None => uuid::Uuid::new_v4().to_string(),
+    };
     let unique_key = match opts.unique_ttl {
         Some(_) => base::unique_key(&queue, task_type, payload),
         None => String::new(),
@@ -105,26 +134,61 @@ pub fn build_message(
         id,
         queue,
         retry: opts.max_retry.unwrap_or(DEFAULT_MAX_RETRY).max(0),
-        timeout: whole_secs(timeout, "timeout")?,
-        deadline: deadline.map_or(0, |d| d.timestamp()),
+        timeout: timing.timeout,
+        deadline: timing.deadline,
         unique_key,
         group_key: opts.group.clone().unwrap_or_default(),
-        retention: whole_secs(opts.retention, "retention")?,
+        retention: timing.retention,
         ..Default::default()
     })
 }
 
-pub async fn enqueue(
-    rdb: &Rdb,
-    task_type: &str,
-    payload: Option<&[u8]>,
-    opts: &EnqueueOptions,
-) -> Result<TaskInfo, Error> {
-    let msg = build_message(task_type, payload, opts)?;
-    let now = Utc::now();
-    let unique_ttl = opts.unique_ttl.map(|d| d.as_secs_f64().ceil() as i64);
+/// Owned counterpart of [`build_message`] that moves `task_type`, `payload`,
+/// `headers`, and string options directly into `TaskMessage` without cloning.
+pub fn build_message_owned(
+    task_type: String,
+    payload: Option<Vec<u8>>,
+    opts: EnqueueOptions,
+) -> Result<TaskMessage, Error> {
+    let timing = validate_and_timing(&task_type, &opts)?;
+    let queue = opts
+        .queue
+        .unwrap_or_else(|| base::DEFAULT_QUEUE_NAME.to_string());
+    let id = opts
+        .task_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let unique_key = match opts.unique_ttl {
+        Some(_) => base::unique_key(&queue, &task_type, payload.as_deref()),
+        None => String::new(),
+    };
 
-    match opts.process_at.filter(|t| *t > now) {
+    Ok(TaskMessage {
+        r#type: task_type,
+        payload: payload.unwrap_or_default(),
+        headers: opts.headers,
+        id,
+        queue,
+        retry: opts.max_retry.unwrap_or(DEFAULT_MAX_RETRY).max(0),
+        timeout: timing.timeout,
+        deadline: timing.deadline,
+        unique_key,
+        group_key: opts.group.unwrap_or_default(),
+        retention: timing.retention,
+        ..Default::default()
+    })
+}
+
+async fn dispatch_enqueue(
+    rdb: &Rdb,
+    msg: TaskMessage,
+    unique_ttl: Option<Duration>,
+    process_at: Option<DateTime<Utc>>,
+    has_group: bool,
+) -> Result<TaskInfo, Error> {
+    let now = Utc::now();
+    let unique_ttl = unique_ttl.map(ceil_secs);
+
+    match process_at.filter(|t| *t > now) {
         Some(process_at) => {
             match unique_ttl {
                 // The lock must outlive the wait until process_at.
@@ -142,9 +206,8 @@ pub async fn enqueue(
                 result: None,
             })
         }
-        None if opts.group.is_some() => {
-            let group = opts.group.as_deref().unwrap_or_default();
-            rdb.add_to_group(&msg, group, unique_ttl).await?;
+        None if has_group => {
+            rdb.add_to_group(&msg, &msg.group_key, unique_ttl).await?;
             Ok(TaskInfo {
                 msg,
                 state: TaskState::Aggregating,
@@ -166,6 +229,36 @@ pub async fn enqueue(
             })
         }
     }
+}
+
+pub async fn enqueue(
+    rdb: &Rdb,
+    task_type: &str,
+    payload: Option<&[u8]>,
+    opts: &EnqueueOptions,
+) -> Result<TaskInfo, Error> {
+    let msg = build_message(task_type, payload, opts)?;
+    dispatch_enqueue(
+        rdb,
+        msg,
+        opts.unique_ttl,
+        opts.process_at,
+        opts.group.is_some(),
+    )
+    .await
+}
+
+pub async fn enqueue_owned(
+    rdb: &Rdb,
+    task_type: String,
+    payload: Option<Vec<u8>>,
+    opts: EnqueueOptions,
+) -> Result<TaskInfo, Error> {
+    let unique_ttl = opts.unique_ttl;
+    let process_at = opts.process_at;
+    let has_group = opts.group.is_some();
+    let msg = build_message_owned(task_type, payload, opts)?;
+    dispatch_enqueue(rdb, msg, unique_ttl, process_at, has_group).await
 }
 
 #[cfg(test)]
@@ -216,5 +309,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(build_message("t", None, &fractional).unwrap().timeout, 2);
+    }
+
+    #[test]
+    fn build_message_owned_matches_borrowed() {
+        let opts = EnqueueOptions {
+            queue: Some("critical".into()),
+            max_retry: Some(5),
+            task_id: Some("task-1".into()),
+            timeout: Some(Duration::from_millis(1001)),
+            unique_ttl: Some(Duration::from_secs(60)),
+            retention: Some(Duration::from_secs(120)),
+            group: Some("g1".into()),
+            headers: [("x".into(), "y".into())].into(),
+            ..Default::default()
+        };
+        let borrowed = build_message("email:send", Some(b"hi"), &opts).unwrap();
+        let owned = build_message_owned("email:send".into(), Some(b"hi".to_vec()), opts).unwrap();
+        assert_eq!(borrowed, owned);
+        assert_eq!(owned.timeout, 2);
     }
 }

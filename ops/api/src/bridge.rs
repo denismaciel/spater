@@ -1,9 +1,9 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::ErrorBody;
+
+const MAX_LINE_CAPACITY: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct ApiError(pub StatusCode, pub String);
@@ -39,18 +41,24 @@ impl IntoResponse for ApiError {
     }
 }
 
-type Reply = Result<Value, ApiError>;
+type Reply = Result<Box<RawValue>, ApiError>;
+
+#[derive(Serialize)]
+struct AdapterRequest<'a, A: Serialize> {
+    op: &'static str,
+    args: &'a A,
+}
 
 struct Call {
     op: &'static str,
-    args: Value,
+    frame: Vec<u8>,
     reply: oneshot::Sender<Reply>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum AdapterReply {
-    Ok(Value),
+    Ok(Box<RawValue>),
     Error { status: u16, detail: String },
 }
 
@@ -92,24 +100,38 @@ impl Bridge {
         // The actor owns both halves of the stream. A disconnected HTTP client
         // can drop its reply receiver without cancelling an in-flight read.
         tokio::spawn(async move {
+            let mut line = String::new();
             while let Some(call) = pending.recv().await {
                 if call.reply.is_closed() {
                     continue;
                 }
-                let mut frame = serde_json::to_vec(&json!({ "op": call.op, "args": call.args }))
-                    .expect("serializing a JSON value");
-                frame.push(b'\n');
-                let mut line = String::new();
+                line.clear();
+                if line.capacity() > MAX_LINE_CAPACITY {
+                    line.shrink_to(MAX_LINE_CAPACITY);
+                }
                 let exchange = async {
-                    input.write_all(&frame).await?;
+                    input.write_all(&call.frame).await?;
                     input.flush().await?;
                     output.read_line(&mut line).await
                 }
                 .await;
                 let reply = match exchange {
-                    Ok(0) | Err(_) => Err(ApiError::unavailable()),
-                    Ok(_) => serde_json::from_str::<AdapterReply>(&line)
-                        .map_err(|_| ApiError::invalid_response()),
+                    Ok(0) => {
+                        eprintln!("Workflow adapter closed stdout during {}", call.op);
+                        Err(ApiError::unavailable())
+                    }
+                    Err(err) => {
+                        eprintln!("Workflow adapter I/O error during {}: {err}", call.op);
+                        Err(ApiError::unavailable())
+                    }
+                    Ok(_) => serde_json::from_str::<AdapterReply>(&line).map_err(|err| {
+                        eprintln!(
+                            "Invalid workflow adapter frame during {}: {:?}",
+                            call.op,
+                            err.classify()
+                        );
+                        ApiError::invalid_response()
+                    }),
                 };
                 match reply {
                     Ok(AdapterReply::Ok(value)) => {
@@ -126,7 +148,6 @@ impl Bridge {
                         let _ = call.reply.send(Err(error));
                     }
                     Err(error) => {
-                        eprintln!("Workflow adapter connection closed during {}", call.op);
                         let _ = call.reply.send(Err(error));
                         break;
                     }
@@ -141,11 +162,19 @@ impl Bridge {
     pub async fn call<T: DeserializeOwned>(
         &self,
         op: &'static str,
-        args: Value,
+        args: impl Serialize,
     ) -> Result<T, ApiError> {
+        let mut frame = serde_json::to_vec(&AdapterRequest { op, args: &args }).map_err(|e| {
+            eprintln!("Failed to serialize {op} request: {e}");
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Workflow operation failed".into(),
+            )
+        })?;
+        frame.push(b'\n');
         let (reply, response) = oneshot::channel();
         self.requests
-            .try_send(Call { op, args, reply })
+            .try_send(Call { op, frame, reply })
             .map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => ApiError(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -154,7 +183,7 @@ impl Bridge {
                 mpsc::error::TrySendError::Closed(_) => ApiError::unavailable(),
             })?;
         let payload = response.await.map_err(|_| ApiError::unavailable())??;
-        serde_json::from_value(payload).map_err(|e| {
+        serde_json::from_str(payload.get()).map_err(|e| {
             eprintln!("Unexpected {op} response: {:?}", e.classify());
             ApiError::invalid_response()
         })

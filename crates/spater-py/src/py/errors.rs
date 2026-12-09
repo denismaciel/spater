@@ -2,7 +2,7 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 
-use crate::rdb;
+use spater::rdb;
 
 create_exception!(
     _core,
@@ -49,7 +49,7 @@ create_exception!(
     "The task is in a state that does not allow the operation."
 );
 
-pub fn rdb_err(e: rdb::Error) -> PyErr {
+pub(crate) fn rdb_err(e: rdb::Error) -> PyErr {
     match e {
         rdb::Error::DuplicateTask => DuplicateTaskError::new_err(e.to_string()),
         rdb::Error::TaskIdConflict => TaskIDConflictError::new_err(e.to_string()),

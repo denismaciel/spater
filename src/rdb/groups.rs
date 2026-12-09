@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 
-use super::{decode, status_to_result, RedisRdb, Result};
+use super::{decode, status_to_result, RedisRdb, Result, AGGREGATION_TIMEOUT};
 use crate::base::{self, TaskMessage};
 
 lua!(ADD_TO_GROUP, "add_to_group.lua");
@@ -19,10 +19,6 @@ lua!(
     "reclaim_stale_aggregation_sets.lua"
 );
 
-/// An aggregation set not deleted within this time is put back into its
-/// group by the recoverer.
-pub const AGGREGATION_TIMEOUT: Duration = Duration::from_secs(120);
-
 impl RedisRdb {
     pub async fn add_to_group(
         &self,
@@ -30,13 +26,13 @@ impl RedisRdb {
         group: &str,
         unique_ttl_secs: Option<i64>,
     ) -> Result<()> {
-        self.publish_queue(&msg.queue).await?;
         let q = &msg.queue;
-        let mut conn = self.conn.clone();
-        let mut inv = match unique_ttl_secs {
-            Some(_) => ADD_TO_GROUP_UNIQUE.prepare_invoke(),
-            None => ADD_TO_GROUP.prepare_invoke(),
+        let script = if unique_ttl_secs.is_some() {
+            &*ADD_TO_GROUP_UNIQUE
+        } else {
+            &*ADD_TO_GROUP
         };
+        let mut inv = script.prepare_invoke();
         inv.key(base::task_key(q, &msg.id))
             .key(base::group_key(q, group))
             .key(base::all_groups(q));
@@ -50,7 +46,7 @@ impl RedisRdb {
         if let Some(ttl) = unique_ttl_secs {
             inv.arg(ttl);
         }
-        let n: i64 = inv.invoke_async(&mut conn).await?;
+        let n: i64 = self.publish_and_invoke(q, script, &inv).await?;
         status_to_result(n)
     }
 
@@ -82,7 +78,7 @@ impl RedisRdb {
             .arg(max_size)
             .arg(max_delay.as_secs())
             .arg(grace_period.as_secs())
-            .arg((Utc::now() + AGGREGATION_TIMEOUT).timestamp())
+            .arg((now + AGGREGATION_TIMEOUT).timestamp())
             .arg(now.timestamp())
             .arg(group)
             .invoke_async(&mut conn)

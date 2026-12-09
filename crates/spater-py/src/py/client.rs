@@ -7,12 +7,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
-use crate::base::{self, TaskState};
-use crate::client::{self, EnqueueOptions, TaskInfo};
-use crate::py_base::Secs;
-use crate::py_errors::rdb_err;
-use crate::rdb::Rdb;
-use crate::{aio, runtime};
+use super::aio::future_into_py;
+use super::errors::rdb_err;
+use super::{block_rdb, future_rdb, non_negative_secs, positive_ts, resolve_rdb, PyBackend, Secs};
+use crate::runtime;
+use spater::client::{self, EnqueueOptions, TaskInfo};
+use spater::postgres::{self, ParamStyle};
+use spater::rdb::Rdb;
 
 fn client_err(e: client::Error) -> PyErr {
     match e {
@@ -39,12 +40,12 @@ impl PyTaskInfo {
         &self.0.msg.r#type
     }
     #[getter]
-    fn payload(&self) -> Vec<u8> {
-        self.0.msg.payload.clone()
+    fn payload(&self) -> &[u8] {
+        &self.0.msg.payload
     }
     #[getter]
-    fn headers(&self) -> HashMap<String, String> {
-        self.0.msg.headers.clone()
+    fn headers(&self) -> &HashMap<String, String> {
+        &self.0.msg.headers
     }
     #[getter]
     fn state(&self) -> &'static str {
@@ -68,9 +69,7 @@ impl PyTaskInfo {
     }
     #[getter]
     fn deadline(&self) -> Option<DateTime<Utc>> {
-        Some(self.0.msg.deadline)
-            .filter(|&t| t > 0)
-            .and_then(|t| DateTime::from_timestamp(t, 0))
+        positive_ts(self.0.msg.deadline)
     }
     #[getter]
     fn group(&self) -> Option<&str> {
@@ -86,20 +85,16 @@ impl PyTaskInfo {
     }
     /// Bytes written by the handler, while the task is retained.
     #[getter]
-    fn result(&self) -> Option<Vec<u8>> {
-        self.0.result.clone()
+    fn result(&self) -> Option<&[u8]> {
+        self.0.result.as_deref()
     }
     #[getter]
     fn completed_at(&self) -> Option<DateTime<Utc>> {
-        Some(self.0.msg.completed_at)
-            .filter(|&t| t > 0)
-            .and_then(|t| DateTime::from_timestamp(t, 0))
+        positive_ts(self.0.msg.completed_at)
     }
     #[getter]
     fn last_failed_at(&self) -> Option<DateTime<Utc>> {
-        Some(self.0.msg.last_failed_at)
-            .filter(|&t| t > 0)
-            .and_then(|t| DateTime::from_timestamp(t, 0))
+        positive_ts(self.0.msg.last_failed_at)
     }
 
     /// `TaskInfo[R]` in annotations names the task's decoded result type.
@@ -108,7 +103,10 @@ impl PyTaskInfo {
         cls: &Bound<'py, PyType>,
         item: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let alias = cls.py().import("types")?.getattr("GenericAlias")?;
+        let py = cls.py();
+        let alias = py
+            .import(pyo3::intern!(py, "types"))?
+            .getattr(pyo3::intern!(py, "GenericAlias"))?;
         alias.call1((cls, item))
     }
 
@@ -127,26 +125,8 @@ fn positive_secs(secs: i64) -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs as u64))
 }
 
-/// Arguments shared by `enqueue` and `aenqueue`, already validated.
-pub(crate) struct EnqueueRequest {
-    task_type: String,
-    payload: Option<Vec<u8>>,
-    pub(crate) opts: EnqueueOptions,
-}
-
-impl EnqueueRequest {
-    async fn run(self, rdb: &Rdb) -> PyResult<PyTaskInfo> {
-        client::enqueue(rdb, &self.task_type, self.payload.as_deref(), &self.opts)
-            .await
-            .map(PyTaskInfo)
-            .map_err(client_err)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn enqueue_request(
-    task_type: String,
-    payload: Option<Vec<u8>>,
+pub(crate) fn enqueue_options(
     queue: Option<String>,
     max_retry: Option<i32>,
     task_id: Option<String>,
@@ -158,7 +138,7 @@ pub(crate) fn enqueue_request(
     retention: Option<Secs>,
     group: Option<String>,
     headers: Option<HashMap<String, String>>,
-) -> PyResult<EnqueueRequest> {
+) -> PyResult<EnqueueOptions> {
     let (timeout, unique, retention) = (
         timeout.map(|s| s.0),
         unique.map(|s| s.0),
@@ -178,66 +158,18 @@ pub(crate) fn enqueue_request(
         ),
         (None, None) => None,
     };
-    Ok(EnqueueRequest {
-        task_type,
-        payload,
-        opts: EnqueueOptions {
-            queue,
-            max_retry,
-            task_id,
-            timeout,
-            deadline,
-            unique_ttl: unique,
-            process_at,
-            retention,
-            group,
-            headers: headers.unwrap_or_default(),
-        },
+    Ok(EnqueueOptions {
+        queue,
+        max_retry,
+        task_id,
+        timeout,
+        deadline,
+        unique_ttl: unique,
+        process_at,
+        retention,
+        group,
+        headers: headers.unwrap_or_default(),
     })
-}
-
-/// Shared storage handle reused across Client, Inspector, Engine and Scheduler.
-#[pyclass(name = "Backend", module = "spater._core", frozen)]
-pub struct PyBackend {
-    pub(crate) rdb: Arc<Rdb>,
-}
-
-#[pymethods]
-impl PyBackend {
-    #[new]
-    #[pyo3(signature = (url = "redis://127.0.0.1:6379/0", *, pool_size = None))]
-    fn new(py: Python<'_>, url: &str, pool_size: Option<usize>) -> PyResult<Self> {
-        let rdb = connect_rdb(py, url, pool_size)?;
-        Ok(Self { rdb })
-    }
-}
-
-pub(crate) fn connect_rdb(
-    py: Python<'_>,
-    url: &str,
-    pool_size: Option<usize>,
-) -> PyResult<Arc<Rdb>> {
-    if pool_size == Some(0) {
-        return Err(PyValueError::new_err("pool_size must be > 0"));
-    }
-    let rdb =
-        runtime::block_on(py, Rdb::connect_with_pool_size(url, pool_size)).map_err(rdb_err)?;
-    Ok(Arc::new(rdb))
-}
-
-pub(crate) fn resolve_rdb(
-    py: Python<'_>,
-    url: &str,
-    pool_size: Option<usize>,
-    backend: Option<PyRef<'_, PyBackend>>,
-) -> PyResult<Arc<Rdb>> {
-    if pool_size == Some(0) {
-        return Err(PyValueError::new_err("pool_size must be > 0"));
-    }
-    if let Some(b) = backend {
-        return Ok(b.rdb.clone());
-    }
-    connect_rdb(py, url, pool_size)
 }
 
 /// Enqueues tasks. Safe to share between threads and event loops.
@@ -261,12 +193,12 @@ impl PyClient {
     }
 
     fn ping(&self, py: Python<'_>) -> PyResult<()> {
-        runtime::block_on(py, self.rdb.ping()).map_err(rdb_err)
+        block_rdb(py, self.rdb.ping())
     }
 
     fn _aping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let rdb = self.rdb.clone();
-        aio::future_into_py(py, async move { rdb.ping().await.map_err(rdb_err) })
+        future_rdb(py, async move { rdb.ping().await })
     }
 
     /// Enqueues a task. `process_at`/`process_in` in the future schedule it
@@ -294,11 +226,16 @@ impl PyClient {
         group: Option<String>,
         headers: Option<HashMap<String, String>>,
     ) -> PyResult<PyTaskInfo> {
-        let req = enqueue_request(
-            task_type, payload, queue, max_retry, task_id, timeout, deadline, unique, process_at,
-            process_in, retention, group, headers,
+        let opts = enqueue_options(
+            queue, max_retry, task_id, timeout, deadline, unique, process_at, process_in,
+            retention, group, headers,
         )?;
-        runtime::block_on(py, req.run(&self.rdb))
+        runtime::block_on(
+            py,
+            client::enqueue_owned(&self.rdb, task_type, payload, opts),
+        )
+        .map(PyTaskInfo)
+        .map_err(client_err)
     }
 
     /// Returns an `asyncio.Future`; `spater.Client.aenqueue` wraps it in a
@@ -326,12 +263,17 @@ impl PyClient {
         group: Option<String>,
         headers: Option<HashMap<String, String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let req = enqueue_request(
-            task_type, payload, queue, max_retry, task_id, timeout, deadline, unique, process_at,
-            process_in, retention, group, headers,
+        let opts = enqueue_options(
+            queue, max_retry, task_id, timeout, deadline, unique, process_at, process_in,
+            retention, group, headers,
         )?;
         let rdb = self.rdb.clone();
-        aio::future_into_py(py, async move { req.run(&rdb).await })
+        future_into_py(py, async move {
+            client::enqueue_owned(&rdb, task_type, payload, opts)
+                .await
+                .map(PyTaskInfo)
+                .map_err(client_err)
+        })
     }
 }
 
@@ -370,77 +312,58 @@ fn pg_enqueue_statement(
     group: Option<String>,
     headers: Option<HashMap<String, String>>,
     paramstyle: &str,
-) -> PyResult<(String, PgRow, PyTaskInfo)> {
-    let req = enqueue_request(
-        task_type, payload, queue, max_retry, task_id, timeout, deadline, None, process_at,
-        process_in, retention, group, headers,
+) -> PyResult<(&'static str, PgRow, PyTaskInfo)> {
+    let opts = enqueue_options(
+        queue, max_retry, task_id, timeout, deadline, None, process_at, process_in, retention,
+        group, headers,
     )?;
-    let msg = client::build_message(&req.task_type, req.payload.as_deref(), &req.opts)
-        .map_err(client_err)?;
-    let now = Utc::now();
-    let (state, pending_since, process_at, grouped_at) = match req.opts.process_at {
-        Some(t) if t > now => (TaskState::Scheduled, None, Some(t), None),
-        _ if req.opts.group.is_some() => (TaskState::Aggregating, None, None, Some(now)),
-        _ => (TaskState::Pending, Some(now), None, None),
-    };
-    let marks: Vec<String> = match paramstyle {
-        "format" => vec!["%s".into(); 8],
-        "numeric" => (1..=8).map(|i| format!("${i}")).collect(),
+    let style = match paramstyle {
+        "format" => ParamStyle::Format,
+        "numeric" => ParamStyle::Numeric,
         _ => {
             return Err(PyValueError::new_err(
                 "paramstyle must be \"format\" (psycopg) or \"numeric\" (asyncpg)",
             ))
         }
     };
-    let sql = format!(
-        "INSERT INTO pyasynq_tasks \
-         (queue, id, state, msg, pending_since, process_at, group_key, grouped_at) \
-         VALUES ({})",
-        marks.join(", ")
-    );
+    let stmt =
+        postgres::enqueue_statement_owned(task_type, payload, opts, style).map_err(client_err)?;
+    let p = stmt.params;
     let row = (
-        msg.queue.clone(),
-        msg.id.clone(),
-        state.as_str(),
-        base::encode_message(&msg),
-        pending_since,
-        process_at,
-        req.opts.group.clone(),
-        grouped_at,
+        p.queue,
+        p.id,
+        p.state,
+        p.msg,
+        p.pending_since,
+        p.process_at,
+        p.group_key,
+        p.grouped_at,
     );
-    let info = TaskInfo {
-        msg,
-        state,
-        next_process_at: process_at.or(pending_since),
-        result: None,
-    };
-    Ok((sql, row, PyTaskInfo(info)))
+    Ok((stmt.sql, row, PyTaskInfo(stmt.info)))
 }
 
 /// The Postgres schema as one SQL script.
 #[pyfunction]
-fn pg_schema() -> String {
-    crate::rdb::pg::migration_sql()
+fn pg_schema() -> &'static str {
+    spater::rdb::pg::migration_sql()
 }
 
 /// Drops the in-process store behind a `memory://` URL, or every store.
 #[pyfunction]
 #[pyo3(signature = (url = None))]
 fn memory_reset(url: Option<&str>) {
-    crate::rdb::memory::reset(url);
+    spater::rdb::memory::reset(url);
 }
 
 /// Moves the clock of the in-process store behind a `memory://` URL forward.
 #[pyfunction]
 fn memory_advance(url: &str, seconds: f64) -> PyResult<()> {
-    let by = std::time::Duration::try_from_secs_f64(seconds)
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("seconds must be non-negative"))?;
-    crate::rdb::memory::advance(url, by);
+    let by = non_negative_secs(seconds, "seconds")?;
+    spater::rdb::memory::advance(url, by);
     Ok(())
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyBackend>()?;
     m.add_class::<PyClient>()?;
     m.add_class::<PyTaskInfo>()?;
     m.add_function(wrap_pyfunction!(pg_enqueue_statement, m)?)?;

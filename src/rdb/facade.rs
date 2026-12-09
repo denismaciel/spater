@@ -1,21 +1,32 @@
+#[cfg(feature = "redis")]
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "redis")]
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{broadcast, Notify};
 
 use super::inspect::{DailyStats, QueueStats, ServerDetail};
+#[cfg(feature = "memory")]
 use super::memory::{is_memory_url, MemoryRdb};
+#[cfg(feature = "postgres")]
 use super::pg::PgRdb;
-use super::{RedisRdb, Result, LEASE_DURATION};
+#[cfg(not(all(feature = "redis", feature = "postgres", feature = "memory")))]
+use super::Error;
+#[cfg(feature = "redis")]
+use super::RedisRdb;
+use super::{Result, LEASE_DURATION};
 use crate::base::{pb, TaskMessage, TaskState};
 use crate::client::TaskInfo;
 
 enum Backend {
+    #[cfg(feature = "redis")]
     Redis(RedisRdb),
+    #[cfg(feature = "postgres")]
     Postgres(PgRdb),
+    #[cfg(feature = "memory")]
     Memory(MemoryRdb),
 }
 
@@ -27,6 +38,7 @@ pub struct Rdb {
 
 /// Task IDs published by `Inspector.cancel_processing`.
 pub enum Cancellations {
+    #[cfg(feature = "redis")]
     Redis(Pin<Box<dyn Stream<Item = redis::Msg> + Send>>),
     Channel(broadcast::Receiver<String>),
 }
@@ -35,6 +47,7 @@ impl Cancellations {
     /// The next canceled task ID, or `None` once the subscription is lost.
     pub async fn next(&mut self) -> Option<String> {
         match self {
+            #[cfg(feature = "redis")]
             Cancellations::Redis(s) => loop {
                 if let Ok(id) = s.next().await?.get_payload::<String>() {
                     return Some(id);
@@ -55,18 +68,51 @@ pub fn is_postgres_url(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
 }
 
+#[cfg(not(feature = "memory"))]
+fn is_memory_url(url: &str) -> bool {
+    url == "memory://" || url.starts_with("memory://")
+}
+
 impl Rdb {
     pub async fn connect(url: &str) -> Result<Self> {
         Self::connect_with_pool_size(url, None).await
     }
 
+    #[allow(unused_variables)]
     pub async fn connect_with_pool_size(url: &str, pool_size: Option<usize>) -> Result<Self> {
         let backend = if is_postgres_url(url) {
-            Backend::Postgres(PgRdb::connect_with_pool_size(url, pool_size).await?)
+            #[cfg(feature = "postgres")]
+            {
+                Backend::Postgres(PgRdb::connect_with_pool_size(url, pool_size).await?)
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                return Err(Error::FailedPrecondition(
+                    "postgres URL requires the `postgres` feature on spater".into(),
+                ));
+            }
         } else if is_memory_url(url) {
-            Backend::Memory(MemoryRdb::connect(url).await?)
+            #[cfg(feature = "memory")]
+            {
+                Backend::Memory(MemoryRdb::connect(url).await?)
+            }
+            #[cfg(not(feature = "memory"))]
+            {
+                return Err(Error::FailedPrecondition(
+                    "memory:// URL requires the `memory` feature on spater".into(),
+                ));
+            }
         } else {
-            Backend::Redis(RedisRdb::connect(url).await?)
+            #[cfg(feature = "redis")]
+            {
+                Backend::Redis(RedisRdb::connect(url).await?)
+            }
+            #[cfg(not(feature = "redis"))]
+            {
+                return Err(Error::FailedPrecondition(
+                    "redis URL requires the `redis` feature on spater".into(),
+                ));
+            }
         };
         Ok(Self { backend })
     }
@@ -74,33 +120,28 @@ impl Rdb {
     /// Pops the oldest pending task from the first queue (in the given
     /// order) that is neither paused nor empty, moving it to active and
     /// granting it a lease. Returns the task and its lease expiration.
-    pub async fn dequeue(&self, qnames: &[String]) -> Result<Option<(TaskMessage, DateTime<Utc>)>> {
+    pub async fn dequeue(&self, qnames: &[&str]) -> Result<Option<(TaskMessage, DateTime<Utc>)>> {
         self.dequeue_with_lease(qnames, LEASE_DURATION).await
     }
 
-    /// How many tasks one dequeue may claim. Batching only pays off on
-    /// Postgres, where each claim costs a commit.
+    /// How many tasks one dequeue may claim in a single broker round-trip.
     pub fn max_dequeue_batch(&self) -> usize {
-        match &self.backend {
-            Backend::Redis(_) => 1,
-            Backend::Postgres(_) | Backend::Memory(_) => 32,
-        }
+        32
     }
 
     /// Up to `max` tasks, as from repeated [`Rdb::dequeue_with_lease`].
     pub async fn dequeue_batch(
         &self,
-        qnames: &[String],
+        qnames: &[&str],
         lease: Duration,
         max: usize,
     ) -> Result<Vec<(TaskMessage, DateTime<Utc>)>> {
         match &self.backend {
-            Backend::Redis(b) => Ok(b
-                .dequeue_with_lease(qnames, lease)
-                .await?
-                .into_iter()
-                .collect()),
+            #[cfg(feature = "redis")]
+            Backend::Redis(b) => b.dequeue_batch(qnames, lease, max).await,
+            #[cfg(feature = "postgres")]
             Backend::Postgres(b) => b.dequeue_batch(qnames, lease, max).await,
+            #[cfg(feature = "memory")]
             Backend::Memory(b) => b.dequeue_batch(qnames, lease, max).await,
         }
     }
@@ -109,7 +150,9 @@ impl Rdb {
     /// checks can run without waiting out their interval. Only `memory://`.
     pub fn clock_notifier(&self) -> Option<Arc<Notify>> {
         match &self.backend {
+            #[cfg(feature = "memory")]
             Backend::Memory(b) => Some(b.clock_notifier()),
+            #[cfg(any(feature = "redis", feature = "postgres"))]
             _ => None,
         }
     }
@@ -118,8 +161,11 @@ impl Rdb {
     /// skip the rest of its poll interval. Redis has no such signal.
     pub async fn pending_notifier(&self) -> Option<Arc<Notify>> {
         match &self.backend {
+            #[cfg(feature = "redis")]
             Backend::Redis(_) => None,
+            #[cfg(feature = "postgres")]
             Backend::Postgres(b) => Some(b.pending_notifier().await),
+            #[cfg(feature = "memory")]
             Backend::Memory(b) => Some(b.pending_notifier()),
         }
     }
@@ -132,8 +178,11 @@ macro_rules! delegate {
                 $(#[$m])*
                 pub async fn $name(&self $(, $arg: $ty)*) -> $ret {
                     match &self.backend {
+                        #[cfg(feature = "redis")]
                         Backend::Redis(b) => b.$name($($arg),*).await,
+                        #[cfg(feature = "postgres")]
                         Backend::Postgres(b) => b.$name($($arg),*).await,
+                        #[cfg(feature = "memory")]
                         Backend::Memory(b) => b.$name($($arg),*).await,
                     }
                 }
@@ -148,7 +197,7 @@ delegate! {
     fn enqueue_unique(&self, msg: &TaskMessage, ttl_secs: i64, now_nanos: i64) -> Result<()>;
     fn schedule(&self, msg: &TaskMessage, process_at_unix: i64) -> Result<()>;
     fn schedule_unique(&self, msg: &TaskMessage, process_at_unix: i64, ttl_secs: i64) -> Result<()>;
-    fn dequeue_with_lease(&self, qnames: &[String], lease: Duration)
+    fn dequeue_with_lease(&self, qnames: &[&str], lease: Duration)
         -> Result<Option<(TaskMessage, DateTime<Utc>)>>;
     fn done(&self, msg: &TaskMessage) -> Result<()>;
     fn mark_as_complete(&self, msg: &TaskMessage) -> Result<()>;

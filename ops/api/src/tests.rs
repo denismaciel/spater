@@ -53,6 +53,8 @@ for line in sys.stdin:
     op, args = request['op'], request['args']
     if op == 'list_runs' and args == {'q': 'hello world', 'status': 'running', 'offset': 4}:
         reply = {'ok': {'items': [], 'total': 6}}
+    elif op == 'children' and args == {'id': 'parent-1', 'node': 'map', 'limit': 10}:
+        reply = {'ok': {'items': [], 'total': 0}}
     elif op == 'launch' and args == {'name': 'demo', 'input': [False, 123456789012345678901234567890]}:
         reply = {'ok': {'run_id': 'new-id'}}
     elif op == 'rerun' and args == {'id': 'missing'}:
@@ -84,6 +86,17 @@ for line in sys.stdin:
         )
         .await,
         (StatusCode::OK, json!({"items": [], "total": 6})),
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::GET,
+            "/api/v1/runs/parent-1/children?node=map&limit=10",
+            &local,
+            ""
+        )
+        .await,
+        (StatusCode::OK, json!({"items": [], "total": 0})),
     );
     assert_eq!(
         send(
@@ -132,14 +145,31 @@ for line in sys.stdin:
         send(&app, Method::POST, path, &local, "{}").await.0,
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
-    for headers in [
-        vec![local[0], ("origin", "https://example.org")],
-        vec![local[0], ("origin", "https://127.0.0.1:8410")],
-        vec![local[0], ("sec-fetch-site", "cross-site")],
-        vec![("host", "rebind.example")],
+    for (method, headers) in [
+        (
+            Method::POST,
+            vec![local[0], ("origin", "https://example.org")],
+        ),
+        (
+            Method::POST,
+            vec![local[0], ("origin", "https://127.0.0.1:8410")],
+        ),
+        (
+            Method::POST,
+            vec![local[0], ("sec-fetch-site", "cross-site")],
+        ),
+        (
+            Method::DELETE,
+            vec![local[0], ("sec-fetch-site", "cross-site")],
+        ),
+        (
+            Method::PUT,
+            vec![local[0], ("origin", "https://example.org")],
+        ),
+        (Method::POST, vec![("host", "rebind.example")]),
     ] {
         assert_eq!(
-            send(&app, Method::POST, path, &headers, "{}").await.0,
+            send(&app, method, path, &headers, "{}").await.0,
             StatusCode::FORBIDDEN
         );
     }

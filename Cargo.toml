@@ -1,18 +1,37 @@
+[workspace]
+members = [".", "crates/spater-py"]
+exclude = ["ops/api"]
+resolver = "2"
+
 [package]
 name = "spater"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
+description = "asynq-compatible distributed task queue for Rust and Python"
 
 [lib]
-name = "_core"
-crate-type = ["cdylib"]
+name = "spater"
+crate-type = ["rlib"]
+
+[features]
+default = ["redis", "postgres", "memory", "json"]
+redis = ["dep:redis"]
+postgres = [
+    "dep:deadpool-postgres",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+]
+memory = []
+json = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10.4"
 croner = "4.0.2"
-deadpool-postgres = "0.14.2"
+deadpool-postgres = { version = "0.14.2", optional = true }
 futures-util = "0.3.34"
 gethostname = "1.1.0"
 hex = "0.4.3"
@@ -20,20 +39,22 @@ log = "0.4.35"
 md-5 = "0.11.0"
 prost = "0.14.4"
 prost-types = "0.14.4"
-pyo3 = { version = "0.30.1", features = ["abi3-py310", "chrono"] }
-pyo3-log = "0.13.5"
 rand = "0.10.3"
-redis = { version = "1.8.1", features = ["tokio-comp", "connection-manager", "script"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+redis = { version = "1.8.1", features = ["tokio-comp", "connection-manager", "script"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
-tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
-tokio-postgres-rustls = "0.14.0"
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"], optional = true }
+tokio-postgres-rustls = { version = "0.14.0", optional = true }
 tokio-util = "0.7.20"
 uuid = { version = "1.29.0", features = ["v4"] }
-webpki-roots = "1.0.11"
+webpki-roots = { version = "1.0.11", optional = true }
 
 [build-dependencies]
-pyo3-build-config = "0.30.1"
 prost-build = "0.14.4"
 protox = "0.10.0"
+
+[lints.rust]
+unsafe_code = "forbid"

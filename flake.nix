@@ -4,9 +4,16 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
   inputs.rust-overlay.url = "github:oxalica/rust-overlay";
   inputs.rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
+  inputs.md-orphans.url = "github:denismaciel/md-orphans";
+  inputs.md-orphans.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
-    { self, nixpkgs, rust-overlay }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      md-orphans,
+    }:
     let
       lib = nixpkgs.lib;
       systems = [
@@ -51,6 +58,7 @@
               postgresql_17
               protobuf
               pkg-config
+              md-orphans.packages.${system}.default
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

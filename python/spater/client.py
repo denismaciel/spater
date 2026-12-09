@@ -11,10 +11,12 @@ if TYPE_CHECKING:
 
 
 class Client(_core.Client):
-    """Enqueues tasks into Redis using asynq's wire format.
+    """Enqueues tasks into Redis, Postgres, or an in-memory broker.
 
-    The blocking methods release the GIL while waiting on Redis, so the same
-    client can be shared between threads and event loops.
+    Accepts ``redis://`` (wire-compatible with Go's asynq), ``postgresql://``
+    / ``postgres://``, or ``memory://<name>`` URLs. Blocking methods
+    (``enqueue``, ``ping``) release the GIL while waiting on I/O, so one
+    client can be shared across threads and event loops.
     """
 
     # The Rust side returns an eager asyncio.Future bound to the loop running
@@ -23,7 +25,9 @@ class Client(_core.Client):
     async def aenqueue(
         self, task_type: str, payload: bytes | None = None, **options: Unpack[EnqueueOptions]
     ) -> _core.TaskInfo:
+        """Asynchronously enqueue a task and return its ``TaskInfo``."""
         return await self._aenqueue(task_type, payload, **options)
 
     async def aping(self) -> None:
+        """Asynchronously check connectivity to the configured broker."""
         await self._aping()

@@ -15,6 +15,8 @@ PostEnqueue = Callable[[str, "_core.TaskInfo | None", "BaseException | None"], N
 
 @dataclass
 class PeriodicEntry:
+    """A periodic task entry registered via ``Asynq.periodic``."""
+
     cronspec: str
     task: Any
     payload: Any = None
@@ -22,11 +24,14 @@ class PeriodicEntry:
 
 
 class Scheduler:
-    """Enqueues tasks on cron specs ("*/5 * * * *", "@daily",
-    "@every 30s", "CRON_TZ=Europe/Berlin 0 9 * * *").
+    """Enqueues tasks on cron schedules against Redis, Postgres, or in-memory brokers.
+
+    Accepts ``redis://``, ``postgresql://`` / ``postgres://``, or
+    ``memory://<name>`` URLs and standard cron specs (``"*/5 * * * *"``,
+    ``"@daily"``, ``"@every 30s"``, ``"CRON_TZ=Europe/Berlin 0 9 * * *"``).
 
     Runs alongside workers; every scheduler instance enqueues its own
-    entries, so run exactly one per set of periodic tasks.
+    entries, so run one instance per set of periodic tasks.
     """
 
     def __init__(
@@ -40,6 +45,7 @@ class Scheduler:
         install_signal_handlers: bool = True,
         _backend: _core.Backend | None = None,
     ):
+        """Create a scheduler for ``redis_url`` (``redis://``, ``postgresql://``, or ``memory://``)."""
         cb = None
         if post_enqueue is not None:
 
@@ -58,6 +64,7 @@ class Scheduler:
 
     @property
     def id(self) -> str:
+        """Unique identifier for this scheduler instance."""
         return self._core.id
 
     def register(
@@ -68,16 +75,19 @@ class Scheduler:
         options: dict[str, Any] | None = None,
         **more: Any,
     ) -> str:
-        """Returns the entry id."""
+        """Register a periodic task and return its entry ID."""
         return self._core.register(cronspec, task_type, payload, **{**(options or {}), **more})
 
     def unregister(self, entry_id: str) -> bool:
+        """Remove a registered entry by ID; returns ``True`` if it existed."""
         return self._core.unregister(entry_id)
 
     def shutdown(self) -> None:
+        """Signal the running scheduler loop to stop cleanly."""
         self._core.shutdown()
 
     async def run(self) -> None:
+        """Run the scheduler loop until ``shutdown()`` or a termination signal."""
         loop = asyncio.get_running_loop()
         installed = []
         if self._install_signals and threading.current_thread() is threading.main_thread():
@@ -100,4 +110,5 @@ class Scheduler:
                 loop.remove_signal_handler(sig)
 
     def run_forever(self) -> None:
+        """Blocking entry point that runs :meth:`run` via ``asyncio.run``."""
         asyncio.run(self.run())

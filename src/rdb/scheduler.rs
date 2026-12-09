@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use prost::Message;
 use redis::AsyncCommands;
 
-use super::{RedisRdb, Result};
+use super::{pipe_scripts, RedisRdb, Result, MAX_EVENTS};
 use crate::base::{self, pb};
 
 lua!(WRITE_SCHEDULER_ENTRIES, "write_scheduler_entries.lua");
@@ -15,9 +15,6 @@ lua!(
     RECORD_SCHEDULER_ENQUEUE_EVENT,
     "record_scheduler_enqueue_event.lua"
 );
-
-/// Enqueue events kept per entry.
-pub const MAX_EVENTS: i64 = 1000;
 
 impl RedisRdb {
     pub async fn write_scheduler_entries(
@@ -27,23 +24,30 @@ impl RedisRdb {
         ttl: Duration,
     ) -> Result<()> {
         let key = base::scheduler_entries_key(scheduler_id);
-        let mut conn = self.conn.clone();
         let exp = (Utc::now() + ttl).timestamp();
-        let _: i64 = conn.zadd(base::ALL_SCHEDULERS, &key, exp).await?;
         let mut inv = WRITE_SCHEDULER_ENTRIES.prepare_invoke();
         inv.key(&key).arg(ttl.as_secs().max(1));
         for e in entries {
             inv.arg(e.encode_to_vec());
         }
-        let _: () = inv.invoke_async(&mut conn).await?;
-        Ok(())
+        let mut pipe = redis::pipe();
+        pipe.zadd(base::ALL_SCHEDULERS, &key, exp)
+            .ignore()
+            .invoke_script(&inv)
+            .ignore();
+        let mut conn = self.conn.clone();
+        pipe_scripts::<()>(&mut conn, &pipe, &[&WRITE_SCHEDULER_ENTRIES]).await
     }
 
     pub async fn clear_scheduler_entries(&self, scheduler_id: &str) -> Result<()> {
         let key = base::scheduler_entries_key(scheduler_id);
+        let mut pipe = redis::pipe();
+        pipe.zrem(base::ALL_SCHEDULERS, &key)
+            .ignore()
+            .del(&key)
+            .ignore();
         let mut conn = self.conn.clone();
-        let _: i64 = conn.zrem(base::ALL_SCHEDULERS, &key).await?;
-        let _: i64 = conn.del(&key).await?;
+        pipe.exec_async(&mut conn).await?;
         Ok(())
     }
 
@@ -55,10 +59,7 @@ impl RedisRdb {
     ) -> Result<()> {
         let event = pb::SchedulerEnqueueEvent {
             task_id: task_id.to_string(),
-            enqueue_time: Some(prost_types::Timestamp {
-                seconds: enqueued_at.timestamp(),
-                nanos: enqueued_at.timestamp_subsec_nanos() as i32,
-            }),
+            enqueue_time: Some(base::proto_timestamp(enqueued_at)),
         };
         let mut conn = self.conn.clone();
         let _: () = RECORD_SCHEDULER_ENQUEUE_EVENT

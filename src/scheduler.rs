@@ -11,13 +11,17 @@ use chrono_tz::Tz;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::base::pb;
+use crate::base::{pb, proto_timestamp};
 use crate::client::{self, EnqueueOptions, TaskInfo};
 use crate::rdb::{self, Rdb};
 
 macro_rules! slog {
     ($lvl:ident, $($arg:tt)+) => { ::log::$lvl!(target: "spater.scheduler", $($arg)+) };
 }
+
+/// How long shutdown waits to clear scheduler history and entry state when the
+/// broker is unresponsive.
+const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum Schedule {
@@ -92,7 +96,7 @@ pub fn parse_go_duration(s: &str) -> Result<Duration, String> {
             .unwrap_or(rest.len());
         let scale = match &rest[..unit_len] {
             "ns" => 1e-9,
-            "us" | "µs" => 1e-6,
+            "us" | "µs" | "μs" => 1e-6,
             "ms" => 1e-3,
             "s" => 1.0,
             "m" => 60.0,
@@ -102,7 +106,7 @@ pub fn parse_go_duration(s: &str) -> Result<Duration, String> {
         total += value * scale;
         rest = &rest[unit_len..];
     }
-    Ok(Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total).map_err(|_| err())
 }
 
 fn go_duration(d: Duration) -> String {
@@ -152,6 +156,7 @@ struct Entry {
     task_type: String,
     payload: Vec<u8>,
     opts: EnqueueOptions,
+    option_strings: Vec<String>,
     next: Option<DateTime<Utc>>,
     prev: Option<DateTime<Utc>>,
 }
@@ -195,8 +200,9 @@ impl Scheduler {
         opts: EnqueueOptions,
     ) -> Result<String, String> {
         let schedule = Schedule::parse(spec, self.tz)?;
-        client::build_message(task_type, Some(&payload), &opts).map_err(|e| e.to_string())?;
+        client::validate_options(task_type, &opts).map_err(|e| e.to_string())?;
         let id = uuid::Uuid::new_v4().to_string();
+        let option_strings = option_strings(&opts);
         self.entries.lock().unwrap().push(Entry {
             id: id.clone(),
             spec: spec.to_string(),
@@ -205,6 +211,7 @@ impl Scheduler {
             task_type: task_type.to_string(),
             payload,
             opts,
+            option_strings,
             prev: None,
         });
         self.wake.notify_one();
@@ -217,7 +224,9 @@ impl Scheduler {
         entries.retain(|e| e.id != id);
         let removed = entries.len() != before;
         drop(entries);
-        self.wake.notify_one();
+        if removed {
+            self.wake.notify_one();
+        }
         removed
     }
 
@@ -226,10 +235,6 @@ impl Scheduler {
     }
 
     fn snapshot(&self) -> Vec<pb::SchedulerEntry> {
-        let ts = |t: DateTime<Utc>| prost_types::Timestamp {
-            seconds: t.timestamp(),
-            nanos: t.timestamp_subsec_nanos() as i32,
-        };
         self.entries
             .lock()
             .unwrap()
@@ -239,9 +244,9 @@ impl Scheduler {
                 spec: e.spec.clone(),
                 task_type: e.task_type.clone(),
                 task_payload: e.payload.clone(),
-                enqueue_options: option_strings(&e.opts),
-                next_enqueue_time: e.next.map(ts),
-                prev_enqueue_time: e.prev.map(ts),
+                enqueue_options: e.option_strings.clone(),
+                next_enqueue_time: e.next.map(proto_timestamp),
+                prev_enqueue_time: e.prev.map(proto_timestamp),
             })
             .collect()
     }
@@ -263,6 +268,7 @@ impl Scheduler {
         slog!(info, "scheduler starting: id={}", self.id);
         self.beat().await;
         let mut heartbeat = tokio::time::interval(self.heartbeat);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
         loop {
             let next_due = self
@@ -276,6 +282,7 @@ impl Scheduler {
                 .map(|t| (t - Utc::now()).to_std().unwrap_or_default())
                 .unwrap_or(Duration::from_secs(3600));
             tokio::select! {
+                biased;
                 _ = self.stop.cancelled() => break,
                 _ = heartbeat.tick() => self.beat().await,
                 _ = self.wake.notified() => {}
@@ -289,13 +296,21 @@ impl Scheduler {
             .iter()
             .map(|e| e.id.clone())
             .collect();
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_CLEANUP_TIMEOUT;
         for id in ids {
-            if let Err(e) = self.rdb.clear_scheduler_history(&id).await {
-                slog!(warn, "could not clear history of entry {id}: {e}");
+            match tokio::time::timeout_at(deadline, self.rdb.clear_scheduler_history(&id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => slog!(warn, "could not clear history of entry {id}: {e}"),
+                Err(_) => {
+                    slog!(warn, "timed out clearing scheduler history on shutdown");
+                    break;
+                }
             }
         }
-        if let Err(e) = self.rdb.clear_scheduler_entries(&self.id).await {
-            slog!(warn, "could not clear scheduler entries: {e}");
+        match tokio::time::timeout_at(deadline, self.rdb.clear_scheduler_entries(&self.id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => slog!(warn, "could not clear scheduler entries: {e}"),
+            Err(_) => slog!(warn, "timed out clearing scheduler entries on shutdown"),
         }
         slog!(info, "scheduler stopped");
         Ok(())
@@ -374,7 +389,34 @@ mod tests {
             parse_go_duration("1.5s").unwrap(),
             Duration::from_millis(1500)
         );
+        assert_eq!(
+            parse_go_duration("250ns").unwrap(),
+            Duration::from_nanos(250)
+        );
+        assert_eq!(
+            parse_go_duration("100us").unwrap(),
+            Duration::from_micros(100)
+        );
+        // Micro sign (U+00B5) and Greek small letter mu (U+03BC).
+        assert_eq!(
+            parse_go_duration("100\u{00b5}s").unwrap(),
+            Duration::from_micros(100)
+        );
+        assert_eq!(
+            parse_go_duration("100\u{03bc}s").unwrap(),
+            Duration::from_micros(100)
+        );
+        assert_eq!(
+            parse_go_duration("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert!(parse_go_duration("").is_err());
         assert!(parse_go_duration("5 minutes").is_err());
+        assert!(parse_go_duration("1e999s").is_err());
+        // Huge finite f64 (> u64::MAX secs) and f64::INFINITY must error, never panic.
+        assert!(parse_go_duration("999999999999999999999s").is_err());
+        let inf = format!("{}s", "9".repeat(320));
+        assert!(parse_go_duration(&inf).is_err());
     }
 
     #[test]
