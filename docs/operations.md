@@ -219,7 +219,7 @@ Rust log levels are cached via `pyo3-log` for low overhead. If you reconfigure P
 ### Postgres `pool_size`
 
 - Broker pool: `Asynq(url, pool_size=16)` (default `16`). Reused across `app.client`, `app.inspector`, `app.worker()`, and `app.scheduler()`. Each worker backend also holds `1` dedicated `LISTEN` connection.
-- Flow store pool: `Runner(url, pool_size=4)` / `FlowQueue(app, ..., pool_size=4)` (default `4` `psycopg` connections).
+- Flow store pool: `Runner(url, pool_size=4)` / `FlowQueue(app, ..., pool_size=4)` (default `4` connections per store via `tokio-postgres`).
 - Size pools against PostgreSQL `max_connections` × number of worker processes (e.g., 4 processes × 8 connections = 32 connections).
 
 ### Tokio thread count (`SPATER_TOKIO_THREADS`)

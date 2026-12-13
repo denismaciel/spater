@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sys
 import time
 from datetime import timedelta
 from typing import Any
@@ -266,33 +267,81 @@ async def test_store_cancel_fences_active_owner_and_cancels_children(url: str) -
 async def test_postgres_pool_reuses_connections_and_recovers_after_disconnect(pg_url: str) -> None:
     import psycopg
 
-    store = open_store(pg_url, pool_size=2)
+    store = open_store(pg_url + "?application_name=flow_pool_test", pool_size=2)
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+
+        def sessions() -> list[int]:
+            return [
+                row[0]
+                for row in admin.execute("SELECT pid FROM pg_stat_activity WHERE application_name = 'flow_pool_test'")
+            ]
+
+        await store.create(run("root"), DEFINITION)
+        (pid,) = sessions()
+        await store.get("root")
+        assert sessions() == [pid]
+        admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        assert await store.get("root") == run("root")
+        assert pid not in sessions()
+        await asyncio.gather(*(store.get("root") for _ in range(6)))
+        assert 1 <= len(sessions()) <= 2
+        await store.aclose()
+        for _ in range(50):
+            if not sessions():
+                break
+            await asyncio.sleep(0.01)
+        assert sessions() == []
+
+
+async def test_postgres_store_needs_neither_psycopg_nor_python_threads(
+    pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_thread(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("workflow storage must use the Tokio runtime")
+
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    monkeypatch.setattr(asyncio, "to_thread", unexpected_thread)
+    store = open_store(pg_url)
     try:
-        assert store._pool is not None
-        pids: list[int] = []
-
-        def read_pid(db: Any) -> int:
-            row = db.execute("SELECT pg_backend_pid()").fetchone()
-            assert row is not None
-            return int(row[0])
-
-        pids.append(await store._transaction(read_pid))
-        pids.append(await store._transaction(read_pid))
-        assert pids[0] == pids[1]
-
-        # Terminate the pooled idle backend from an external connection; next op must recover cleanly.
-        with psycopg.connect(pg_url, autocommit=True) as admin:
-            admin.execute("SELECT pg_terminate_backend(%s)", (pids[0],))
-
-        recovered_pid = await store._transaction(read_pid)
-        assert recovered_pid != pids[0]
-
-        # Concurrent transactions respect pool_size and leave idle connections reusable.
-        await asyncio.gather(*(store._transaction(read_pid) for _ in range(6)))
-        assert 1 <= len(store._pool._idle) <= 2
+        owner = ("root", await store.create_and_claim(run("root"), DEFINITION))
+        await store.put_attempt("root", "work", 1, {"output": 42}, owner)
+        assert (await store.attempts_with_payload("root"))[0]["output"] == 42
+        await store.update("root", {"status": "succeeded"}, owner)
+        assert "output" not in (await store.attempts_with_payload("root"))[0]
     finally:
         await store.aclose()
-    assert len(store._pool._idle) == 0
+
+
+async def test_postgres_rollback_and_cancellation_settle_before_reuse(pg_url: str) -> None:
+    store = open_store(pg_url, pool_size=1)
+    await store.create(run("root"), DEFINITION)
+
+    async def fail(db: Any) -> None:
+        await db.write_run(run("root") | {"status": "failed"})
+        raise ValueError("aborted")
+
+    with pytest.raises(ValueError, match="aborted"):
+        await store._transaction(fail)
+    assert await store.get("root") == run("root")
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write(db: Any) -> None:
+        await db.write_run(run("root") | {"marker": "committed"})
+        started.set()
+        await release.wait()
+
+    task = asyncio.create_task(store._transaction(write))
+    await asyncio.wait_for(started.wait(), 2)
+    for _ in range(2):
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await store.get("root"))["marker"] == "committed"
+    await store.aclose()
 
 
 async def test_only_expected_broker_task_can_execute_or_park(url: str) -> None:

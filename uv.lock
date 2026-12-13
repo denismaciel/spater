@@ -745,13 +745,10 @@ wheels = [
 
 [[package]]
 name = "spater"
-version = "0.7.0"
+version = "0.8.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
-flow-postgres = [
-    { name = "psycopg" },
-]
 metrics = [
     { name = "prometheus-client" },
 ]
@@ -795,7 +792,6 @@ test = [
 requires-dist = [
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.25" },
     { name = "prometheus-client", marker = "extra == 'metrics'", specifier = ">=0.20" },
-    { name = "psycopg", marker = "extra == 'flow-postgres'", specifier = ">=3.2" },
 ]
 provides-extras = ["flow-postgres", "metrics", "otel"]
 

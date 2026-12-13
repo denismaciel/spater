@@ -215,7 +215,7 @@ async with Runner("memory://reports", concurrency=4) as runner:
         print(result.node_id, result.reason)
 ```
 
-For durable Postgres storage, install `spater[flow-postgres]` (`psycopg>=3.2`):
+For durable storage, pass a Postgres URL to `Runner`.
 
 ```python
 async with Runner("postgresql://app@localhost/app", concurrency=10, pool_size=4) as runner:
@@ -223,6 +223,17 @@ async with Runner("postgresql://app@localhost/app", concurrency=10, pool_size=4)
 ```
 
 `Runner` creates `flow_definitions`, `flow_runs`, and `flow_node_runs` automatically on first use under a Postgres advisory lock.
+
+As of 0.8, the native engine performs workflow I/O on Tokio. The existing tables,
+JSON records and delivery generations carry over. Existing `flow-postgres`
+requirements still resolve, but no longer install psycopg. Applications that
+import psycopg themselves should declare it directly.
+
+The workflow store uses the [broker's PostgreSQL connection settings](backends.md#postgres-backend)
+and a separate pool of up to four connections by default. Check any libpq-specific
+URL options before upgrading. PostgreSQL errors surface as `spater.PostgresError`.
+Use the runner as an async context manager or call `await runner.aclose()` when
+finished. Cancellation waits for the current transaction to settle.
 
 ### Queued execution on Spater workers (`FlowQueue`)
 

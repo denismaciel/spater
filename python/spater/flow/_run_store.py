@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import sqlite3
 import time
 import weakref
-from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from threading import BoundedSemaphore, Lock
+from threading import Lock
 from typing import TYPE_CHECKING, Any, TypeVar
+
+from spater._core import _FlowStore, _FlowTransaction
 
 from ._nodes import RunExistsError
 from ._run_tasks import settle
+from ._sqlite import SQLiteTransaction
 
 if TYPE_CHECKING:
-    import psycopg
     from typing_extensions import LiteralString
 
 Record = dict[str, Any]
@@ -115,59 +115,48 @@ def _watch(row: tuple[Any, ...]) -> DeliveryWatch | None:
 
 
 class _DB:
-    def __init__(self, conn: sqlite3.Connection | psycopg.Connection[Any]):
-        self.conn = conn
+    def __init__(self, tx: SQLiteTransaction | _FlowTransaction) -> None:
+        self.tx = tx
 
-    def execute(self, sql: LiteralString, params: tuple[Any, ...] = ()) -> sqlite3.Cursor | psycopg.Cursor[Any]:
-        if isinstance(self.conn, sqlite3.Connection):
-            return self.conn.execute(sql, params)
-        return self.conn.execute(sql.replace("?", "%s"), params)
-
-    def index_old_runs(self) -> None:
-        while rows := self.execute(
-            "SELECT id, record FROM flow_runs WHERE workflow_key IS NULL OR rerun_source IS NULL ORDER BY id LIMIT 128"
-        ).fetchall():
+    async def index_old_runs(self) -> None:
+        # Only PostgreSQL can have records from older writers. Use the same
+        # JSON encoding as new runs, including escaped NULs and ordered keys.
+        if isinstance(self.tx, SQLiteTransaction):
+            return
+        while rows := await self.tx.unindexed():
             batch = []
             for run_id, text in rows:
                 row = _read(text)
                 batch.append((_dump(row["job"]), row["started_at"], _dump(row.get("rerun_of")), run_id))
-            sql = "UPDATE flow_runs SET workflow_key = ?, started_at = ?, rerun_source = ? WHERE id = ?"
-            with contextlib.closing(self.conn.cursor()) as cursor:
-                cursor.executemany(sql if isinstance(self.conn, sqlite3.Connection) else sql.replace("?", "%s"), batch)
+            await self.tx.index(batch)
 
-    def locked_row(self, sql: LiteralString, params: tuple[Any, ...], *, share: bool = False) -> tuple[Any, ...] | None:
-        if not isinstance(self.conn, sqlite3.Connection):
-            sql += " FOR SHARE" if share else " FOR UPDATE"
-        return self.execute(sql, params).fetchone()
-
-    def root(self, owner: Owner, *, share: bool = False) -> str:
+    async def root(self, owner: Owner, *, share: bool = False) -> str:
         """Lock the root before reading or modifying any record in its tree."""
-        sql = "SELECT generation, status FROM flow_runs WHERE id = ? AND root_id = id"
-        row = self.locked_row(sql, (owner[0],), share=share)
+        row = await self.tx.lock_root(owner[0], share, False)
         if row is None or row[0] != owner[1]:
             raise ClaimLost(f"claim {owner[1]} no longer owns root run {owner[0]!r}")
         return str(row[1])
 
-    def run(self, run_id: str) -> Record:
-        row = self.execute("SELECT record FROM flow_runs WHERE id = ?", (run_id,)).fetchone()
-        if row is None:
+    async def run(self, run_id: str) -> Record:
+        record = await self.tx.run(run_id)
+        if record is None:
             raise KeyError(run_id)
-        return _read(row[0])
+        return _read(record)
 
-    def write_run(self, run: Record) -> None:
-        self.execute("UPDATE flow_runs SET status = ?, record = ? WHERE id = ?", (run["status"], _dump(run), run["id"]))
+    async def write_run(self, run: Record, *, fence: bool = False) -> None:
+        await self.tx.save(run["id"], run["status"], _dump(run), fence)
 
-    def attempts(self, run_id: str) -> list[Record]:
-        rows = self.execute("SELECT record FROM flow_node_runs WHERE run_id = ? ORDER BY node_id, attempt", (run_id,))
-        return [_read(record) for (record,) in rows]
+    async def attempts(self, run_id: str, payloads: bool = False) -> list[Record]:
+        rows = await self.tx.attempts(run_id, payloads)
+        return [_read(record) | (_read(payload) if payload is not None else {}) for record, payload in rows]
 
-    def terminalize(self, run: Record) -> None:
+    async def terminalize(self, run: Record, *, fence: bool = False) -> None:
         """Release full values and close interrupted activations in the same commit."""
-        self.write_run(run)
-        self.execute("UPDATE flow_node_runs SET payload = NULL WHERE run_id = ? AND payload IS NOT NULL", (run["id"],))
+        await self.write_run(run, fence=fence)
+        await self.tx.release(run["id"])
         if run["status"] == "succeeded":
             return
-        for attempt in self.attempts(run["id"]):
+        for attempt in await self.attempts(run["id"]):
             if attempt["status"] in _TERMINAL or attempt["status"] in ("retried", "skipped"):
                 continue
             failed = (
@@ -179,38 +168,30 @@ class _DB:
             attempt["finished_at"] = run.get("finished_at")
             if failed:
                 attempt["error"] = run.get("error")
-            self.execute(
-                "UPDATE flow_node_runs SET record = ? WHERE run_id = ? AND node_id = ? AND attempt = ?",
-                (_dump(attempt), run["id"], attempt["node_id"], attempt["attempt"]),
-            )
+            await self.tx.save_attempt((run["id"], attempt["node_id"], attempt["attempt"]), _dump(attempt), None)
 
-    def cancel_descendants(self, root_id: str, finished_at: float) -> None:
-        active = self.execute(
-            """SELECT record FROM flow_runs WHERE root_id = ?
-            AND status NOT IN ('succeeded', 'failed', 'cancelled')""",
-            (root_id,),
-        ).fetchall()
-        for (record,) in active:
+    async def cancel_descendants(self, root_id: str, finished_at: float) -> None:
+        for record in await self.tx.active(root_id):
             descendant = _read(record)
             descendant.update(status="cancelled", finished_at=finished_at)
-            self.terminalize(descendant)
+            await self.terminalize(descendant)
 
-    def finish_failure(self, root: Record, finished_at: float) -> Record:
+    async def finish_failure(self, root: Record, finished_at: float) -> Record:
         failure = root.get("pending_failure")
         if failure is None:
             raise ValueError("root has no pending failure")
-        current = self.run(failure["run_id"])
+        current = await self.run(failure["run_id"])
         node_id, reason = failure["node_id"], failure["error"]
         while True:
             current.update(status="failed", finished_at=finished_at, node_id=node_id, error=reason)
             current.pop("pending_failure", None)
-            self.terminalize(current)
+            await self.terminalize(current)
             if current["id"] == root["id"]:
                 break
             reason = f"child {current['id']}, {node_id}: {reason}"
             node_id = current["parent_node"]
-            current = self.run(current["parent_id"])
-        self.cancel_descendants(root["id"], finished_at)
+            current = await self.run(current["parent_id"])
+        await self.cancel_descendants(root["id"], finished_at)
         return current
 
 
@@ -274,9 +255,10 @@ class _Memory:
                 with self.lock:
                     del self.waiters[changed]
 
-    def transact(self, fn: Callable[[_DB], T]) -> T:
+    async def transact(self, fn: Callable[[_DB], Awaitable[T]]) -> T:
+        # SQLiteTransaction methods complete inline, without yielding this lock.
         with self.lock, self.conn:
-            return fn(_DB(self.conn))
+            return await fn(_DB(SQLiteTransaction(self.conn)))
 
 
 _registry_lock = Lock()
@@ -308,90 +290,15 @@ def now(url: str) -> float:
     return time.time()
 
 
-class _PgPool:
-    """Small thread-safe LIFO connection pool built directly on psycopg 3."""
-
-    def __init__(self, url: str, max_size: int) -> None:
-        if type(max_size) is not int or max_size < 1:
-            raise ValueError("pool_size must be a positive integer")
-        self.url = url
-        self.max_size = max_size
-        self._slots = BoundedSemaphore(max_size)
-        self._lock = Lock()
-        self._idle: deque[psycopg.Connection[Any]] = deque()
-        weakref.finalize(self, _close_connections, self._idle, self._lock)
-
-    def _is_idle(self, conn: psycopg.Connection[Any]) -> bool:
-        from psycopg.pq import TransactionStatus
-
-        return not conn.closed and conn.info.transaction_status == TransactionStatus.IDLE
-
-    def run(self, fn: Callable[[psycopg.Connection[Any]], T]) -> T:
-        try:
-            import psycopg
-        except ImportError as exc:
-            raise RuntimeError("Postgres flow storage requires psycopg 3") from exc
-
-        self._slots.acquire()
-        conn: psycopg.Connection[Any] | None = None
-        reused = False
-        try:
-            while True:
-                with self._lock:
-                    candidate = self._idle.pop() if self._idle else None
-                if candidate is None:
-                    break
-                if self._is_idle(candidate):
-                    conn = candidate
-                    reused = True
-                    break
-                _discard(candidate)
-            if conn is None:
-                conn = psycopg.connect(self.url)
-            try:
-                return fn(conn)
-            except psycopg.OperationalError:
-                if not reused:
-                    raise
-                # A pooled idle connection can be severed by a server restart or idle timeout.
-                _discard(conn)
-                conn = psycopg.connect(self.url)
-                return fn(conn)
-        finally:
-            if conn is not None:
-                if self._is_idle(conn):
-                    with self._lock:
-                        self._idle.append(conn)
-                else:
-                    _discard(conn)
-            self._slots.release()
-
-    def close(self) -> None:
-        _close_connections(self._idle, self._lock)
-
-
-def _discard(conn: Any) -> None:
-    import psycopg
-
-    with contextlib.suppress(OSError, psycopg.Error):
-        conn.close()
-
-
-def _close_connections(idle: deque[Any], lock: Lock) -> None:
-    with lock:
-        conns = list(idle)
-        idle.clear()
-    for conn in conns:
-        _discard(conn)
-
-
 class RunStore:
     def __init__(self, url: str, *, pool_size: int = 4) -> None:
         self.url = url
         self._memory = _memory(url) if url.startswith("memory://") else None
-        self._pool = None if self._memory is not None else _PgPool(url, pool_size)
-        self._schema_ready = False
-        self._schema_lock = Lock()
+        self._pool = None
+        if self._memory is None:
+            if type(pool_size) is not int or pool_size < 1:
+                raise ValueError("pool_size must be a positive integer")
+            self._pool = _FlowStore(url, pool_size, ";".join(_SCHEMA), ";".join(_HISTORY_INDEXES))
         self._known_defs: set[str] = set()
 
     def close(self) -> None:
@@ -399,8 +306,7 @@ class RunStore:
             self._pool.close()
 
     async def aclose(self) -> None:
-        if self._pool is not None:
-            await asyncio.to_thread(self._pool.close)
+        self.close()
 
     def clock(self) -> float:
         return self._memory.clock() if self._memory is not None else time.time()
@@ -411,37 +317,23 @@ class RunStore:
         else:
             await self._memory.wait_until(due)
 
-    def _postgres(self, fn: Callable[[_DB], T]) -> T:
+    async def _postgres(self, fn: Callable[[_DB], Awaitable[T]]) -> T:
         assert self._pool is not None
+        tx = await self._pool.begin()
+        try:
+            result = await fn(_DB(tx))
+        except BaseException:
+            await tx.finish(False)
+            raise
+        await tx.finish(True)
+        return result
 
-        def run(conn: psycopg.Connection[Any]) -> T:
-            db = _DB(conn)
-            if not self._schema_ready:
-                with self._schema_lock:
-                    if not self._schema_ready:
-                        with conn.transaction():
-                            if db.execute("SELECT to_regclass('flow_runs_lineage_unindexed')").fetchone() == (None,):
-                                db.execute("SELECT pg_advisory_xact_lock(hashtext('spater_flow_schema'))")
-                                if db.execute("SELECT to_regclass('flow_runs_lineage_unindexed')").fetchone() == (
-                                    None,
-                                ):
-                                    for stmt in _SCHEMA:
-                                        db.execute(stmt)
-                                    db.execute("""ALTER TABLE flow_runs ADD COLUMN IF NOT EXISTS workflow_key text,
-                                               ADD COLUMN IF NOT EXISTS rerun_source text, ADD COLUMN IF NOT EXISTS started_at double precision""")
-                                    for stmt in _HISTORY_INDEXES:
-                                        db.execute(stmt)
-                                    db.index_old_runs()
-                        self._schema_ready = True
-            with conn.transaction():
-                return fn(db)
-
-        return self._pool.run(run)
-
-    async def _transaction(self, fn: Callable[[_DB], T]) -> T:
+    async def _transaction(self, fn: Callable[[_DB], Awaitable[T]]) -> T:
         if self._memory is not None:
-            return self._memory.transact(fn)
-        return await settle(asyncio.to_thread(lambda: self._postgres(fn)))
+            return await self._memory.transact(fn)
+        # A cancelled delivery must finish its transaction before another
+        # generation can take over, even across repeated cancellation.
+        return await settle(self._postgres(fn))
 
     async def create(
         self,
@@ -490,50 +382,26 @@ class RunStore:
         digest = run["definition"]
         def_known = digest in self._known_defs
 
-        def create(db: _DB) -> bool:
+        async def create(db: _DB) -> bool:
             if owner is not None:
-                if db.root(owner, share=True) != "running" or run["root_id"] != owner[0]:
+                if await db.root(owner, share=True) != "running" or run["root_id"] != owner[0]:
                     raise ClaimLost("cannot admit a child under an inactive or different root")
-                parent = db.run(run["parent_id"])
+                parent = await db.run(run["parent_id"])
                 if parent["root_id"] != owner[0] or parent["status"] != "running":
                     raise ClaimLost("parent is inactive or belongs to a different root")
             if not def_known:
-                db.execute(
-                    """INSERT INTO flow_definitions (digest, definition_json, graph_json) VALUES (?, ?, ?)
-                              ON CONFLICT (digest) DO NOTHING""",
-                    (digest, definition_json, None if graph is None else _dump(graph)),
-                )
-                if graph is not None:
-                    db.execute(
-                        "UPDATE flow_definitions SET graph_json = ? WHERE digest = ? AND graph_json IS NULL",
-                        (_dump(graph), digest),
-                    )
-            inserted = db.execute(
-                """INSERT INTO flow_runs
-                (id, root_id, definition, parent_id, parent_node, parent_attempt, item_index, generation, status, record, workflow_key, started_at, rerun_source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (
-                    run["id"],
-                    run["root_id"],
-                    digest,
-                    run.get("parent_id"),
-                    run.get("parent_node"),
-                    run.get("parent_attempt"),
-                    run.get("item_index"),
-                    generation,
-                    run["status"],
-                    _dump(run),
-                    _dump(run["job"]),
-                    run["started_at"],
-                    _dump(run.get("rerun_of")),
-                ),
-            )
-            if inserted.rowcount:
+                await db.tx.register(digest, definition_json, None if graph is None else _dump(graph))
+            if await db.tx.insert_run(
+                (run["id"], run["root_id"], digest),
+                (run.get("parent_id"), run.get("parent_node"), run.get("parent_attempt"), run.get("item_index")),
+                (generation, run["status"], _dump(run)),
+                (_dump(run["job"]), run["started_at"], _dump(run.get("rerun_of"))),
+            ):
                 return True
             if fail_if_exists:
                 raise RunExistsError(f"run {run['id']!r} already exists")
             try:
-                prior = db.run(run["id"])
+                prior = await db.run(run["id"])
             except KeyError:
                 raise ValueError("mapped item already belongs to a different child run") from None
             if _lineage(prior) != _lineage(run):
@@ -544,8 +412,7 @@ class RunStore:
 
         created = await self._transaction(create)
         if not def_known and graph is not None:
-            with self._schema_lock:
-                self._known_defs.add(digest)
+            self._known_defs.add(digest)
         return created
 
     async def get(self, run_id: str) -> Record:
@@ -555,27 +422,25 @@ class RunStore:
         """Atomically cancel a root run, fencing any active worker."""
         finished = self.clock()
 
-        def cancel(db: _DB) -> Record:
-            row = db.locked_row("SELECT generation, record FROM flow_runs WHERE id = ? AND root_id = id", (run_id,))
+        async def cancel(db: _DB) -> Record:
+            row = await db.tx.lock_root(run_id, False, True)
             if row is None:
                 try:
-                    existing = db.run(run_id)
+                    existing = await db.run(run_id)
                 except KeyError:
                     raise KeyError(run_id) from None
                 raise ValueError(f"cancel the root run {existing['root_id']!r} instead of mapped child {run_id!r}")
-            generation, record = row
-            root = _read(record)
+            root = _read(row[1])
             if root["status"] in _TERMINAL:
                 return root
             if root.get("pending_failure"):
-                db.execute("UPDATE flow_runs SET generation = ? WHERE id = ?", (int(generation) + 1, run_id))
-                return db.finish_failure(root, finished)
+                await db.write_run(root, fence=True)
+                return await db.finish_failure(root, finished)
             if "delivery" in root:
                 root["delivery"] = {"expected": None}
             root.update(status="cancelled", finished_at=finished)
-            db.execute("UPDATE flow_runs SET generation = ? WHERE id = ?", (int(generation) + 1, run_id))
-            db.terminalize(root)
-            db.cancel_descendants(run_id, finished)
+            await db.terminalize(root, fence=True)
+            await db.cancel_descendants(run_id, finished)
             return root
 
         return await self._transaction(cancel)
@@ -594,101 +459,57 @@ class RunStore:
         rerun_of: str | None = None,
         node: str | None = None,
     ) -> tuple[list[Record], int]:
-        def page(db: _DB) -> tuple[list[Record], int]:
-            db.index_old_runs()
-            where: list[LiteralString] = []
-            args: list[Any] = []
-            if parent is not None:
-                where.append("parent_id = ?")
-                args.append(parent)
-                order: LiteralString = "parent_node, parent_attempt, item_index, id"
-            else:
-                if q:
-                    where.append("(id = root_id OR id = ?)")
-                    args.append(q if "\x00" not in q else None)
-                else:
-                    where.append("id = root_id")
-                order = "started_at DESC, id DESC"
-            if status is not None:
-                where.append("status = ?")
-                args.append(status)
-            if rerun_of is not None:
-                where.append("rerun_source <> 'null' AND rerun_source = ?")
-                args.append(_dump(rerun_of))
-            if node is not None:
-                where.append("parent_node = ?")
-                args.append(node)
-            if workflow is not None:
-                where.append("workflow_key = ?")
-                args.append(_dump(workflow))
-            if since is not None:
-                where.append("started_at >= ?")
-                args.append(since)
-            if until is not None:
-                where.append("started_at <= ?")
-                args.append(until)
+        async def page(db: _DB) -> tuple[list[Record], int]:
+            await db.index_old_runs()
+            needle = None
             if q:
                 needle = "%" + _dump(q.lower())[1:-1].replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
-                where.append("(lower(id) LIKE ? ESCAPE '!' OR lower(workflow_key) LIKE ? ESCAPE '!')")
-                args.extend((needle, needle))
-            clause = " FROM flow_runs WHERE " + " AND ".join(where)
-            params = tuple(args)
-            count = db.execute("SELECT count(*)" + clause, params).fetchone()
-            assert count is not None
-            rows = db.execute(
-                "SELECT record" + clause + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*args, limit, offset)
+            rows, total = await db.tx.page(
+                (offset, limit),
+                (
+                    parent,
+                    status,
+                    _dump(rerun_of) if rerun_of is not None else None,
+                    node,
+                    _dump(workflow) if workflow is not None else None,
+                ),
+                (q if q and "\x00" not in q else None, needle),
+                (since, until),
             )
-            return [_read(record) for (record,) in rows], int(count[0])
+            return [_read(record) for record in rows], total
 
         return await self._transaction(page)
 
     async def latest_runs(self, workflow: str | None = None) -> list[Record]:
-        def load(db: _DB) -> list[Record]:
-            db.index_old_runs()
-            if workflow is not None:
-                rows = db.execute(
-                    """SELECT record FROM flow_runs WHERE workflow_key = ?
-                    ORDER BY started_at DESC, id DESC LIMIT 1""",
-                    (_dump(workflow),),
-                )
-            else:
-                rows = db.execute("""SELECT record FROM flow_runs WHERE id IN (
-                    SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY workflow_key
-                        ORDER BY started_at DESC, id DESC) AS position FROM flow_runs) ranked WHERE position = 1)""")
-            return [_read(record) for (record,) in rows]
+        async def load(db: _DB) -> list[Record]:
+            await db.index_old_runs()
+            rows = await db.tx.latest(None if workflow is None else _dump(workflow))
+            return [_read(record) for record in rows]
 
         return await self._transaction(load)
 
     async def definition(self, digest: str) -> str:
-        def load(db: _DB) -> str:
-            row = db.execute("SELECT definition_json FROM flow_definitions WHERE digest = ?", (digest,)).fetchone()
-            if row is None:
-                raise KeyError(digest)
-            return str(row[0])
-
-        return await self._transaction(load)
+        value = await self._transaction(lambda db: db.tx.definition(digest, False))
+        if value is None:
+            raise KeyError(digest)
+        return value
 
     async def graph(self, digest: str) -> Record:
-        def load(db: _DB) -> Record:
-            row = db.execute("SELECT graph_json FROM flow_definitions WHERE digest = ?", (digest,)).fetchone()
-            if row is None or row[0] is None:
-                raise KeyError(digest)
-            return _read(row[0])
-
-        return await self._transaction(load)
+        value = await self._transaction(lambda db: db.tx.definition(digest, True))
+        if value is None:
+            raise KeyError(digest)
+        return _read(value)
 
     async def claim(self, root_id: str) -> int:
-        def claim(db: _DB) -> int:
-            row = db.locked_row("SELECT generation, record FROM flow_runs WHERE id = ? AND root_id = id", (root_id,))
+        async def claim(db: _DB) -> int:
+            row = await db.tx.lock_root(root_id, False, True)
             if row is None:
                 raise KeyError(root_id)
             generation, record = row
             root = _read(record)
             if "delivery" in root:
                 root["delivery"] = {"expected": None}
-            db.execute(
-                "UPDATE flow_runs SET generation = generation + 1, record = ? WHERE id = ?", (_dump(root), root_id)
-            )
+            await db.write_run(root, fence=True)
             return int(generation) + 1
 
         return await self._transaction(claim)
@@ -696,9 +517,8 @@ class RunStore:
     async def claim_delivery(self, root_id: str, task_id: str) -> int | PendingWake | ObsoleteDelivery:
         """Fence broker claims by the expected delivery token, including genuine redeliveries."""
 
-        def claim(db: _DB) -> int | PendingWake | ObsoleteDelivery:
-            sql = "SELECT generation, record FROM flow_runs WHERE id = ? AND root_id = id"
-            row = db.locked_row(sql, (root_id,))
+        async def claim(db: _DB) -> int | PendingWake | ObsoleteDelivery:
+            row = await db.tx.lock_root(root_id, False, True)
             if row is None:
                 raise KeyError(root_id)
             generation, record = row
@@ -711,9 +531,7 @@ class RunStore:
                     return PendingWake(delivery["due"])
                 return ObsoleteDelivery()
             root["delivery"] = {"expected": task_id}
-            db.execute(
-                "UPDATE flow_runs SET generation = generation + 1, record = ? WHERE id = ?", (_dump(root), root_id)
-            )
+            await db.write_run(root, fence=True)
             return int(generation) + 1
 
         return await self._transaction(claim)
@@ -723,34 +541,27 @@ class RunStore:
         if next_id == task_id:
             raise ValueError("continuation must have a new task ID")
 
-        def park(db: _DB) -> None:
-            if owner[0] != root_id or db.root(owner) != "running":
+        async def park(db: _DB) -> None:
+            if owner[0] != root_id or await db.root(owner) != "running":
                 raise ClaimLost("run is inactive or belongs to a different root")
-            root = db.run(root_id)
+            root = await db.run(root_id)
             if root.get("delivery", {}).get("expected", root_id) != task_id:
                 raise ClaimLost("another delivery owns this run")
             root["delivery"] = {"expected": next_id, "previous": task_id, "due": due}
-            db.write_run(root)
+            await db.write_run(root)
 
         await self._transaction(park)
 
     async def delivery_watches(self, after: str) -> tuple[str, list[DeliveryWatch]]:
-        def page(db: _DB) -> tuple[str, list[DeliveryWatch]]:
-            rows = db.execute(
-                """SELECT id, generation, record FROM flow_runs
-                WHERE id = root_id AND status = 'running' AND id > ? ORDER BY id LIMIT 64""",
-                (after,),
-            ).fetchall()
+        async def page(db: _DB) -> tuple[str, list[DeliveryWatch]]:
+            rows = await db.tx.watches(after)
             return (rows[-1][0] if len(rows) == 64 else ""), [watch for row in rows if (watch := _watch(row))]
 
         return await self._transaction(page)
 
     async def delivery_watch(self, root_id: str) -> DeliveryWatch | None:
-        def load(db: _DB) -> DeliveryWatch | None:
-            row = db.execute(
-                "SELECT id, generation, record FROM flow_runs WHERE id = ? AND id = root_id AND status = 'running'",
-                (root_id,),
-            ).fetchone()
+        async def load(db: _DB) -> DeliveryWatch | None:
+            row = await db.tx.watch(root_id, False)
             return _watch(row) if row else None
 
         return await self._transaction(load)
@@ -758,22 +569,19 @@ class RunStore:
     async def fail_delivery(self, watch: DeliveryWatch, error: str) -> None:
         finished = self.clock()
 
-        def fail(db: _DB) -> None:
-            row = db.locked_row(
-                "SELECT id, generation, record FROM flow_runs WHERE id = ? AND id = root_id AND status = 'running'",
-                (watch.root_id,),
-            )
+        async def fail(db: _DB) -> None:
+            row = await db.tx.watch(watch.root_id, True)
             if row is None or _watch(row) != watch:
                 return
             root = _read(row[2])
             if root.get("pending_failure"):
-                db.finish_failure(root, finished)
+                await db.finish_failure(root, finished)
             else:
                 root.update(
                     status="failed", finished_at=finished, node_id="$delivery", failure_kind="delivery", error=error
                 )
-                db.terminalize(root)
-                db.cancel_descendants(watch.root_id, finished)
+                await db.terminalize(root)
+                await db.cancel_descendants(watch.root_id, finished)
 
         await self._transaction(fail)
 
@@ -782,9 +590,9 @@ class RunStore:
             raise ValueError("cannot update run identity fields")
         is_child = run_id != owner[0]
 
-        def update(db: _DB) -> None:
-            root_status = db.root(owner, share=is_child)
-            run = db.run(run_id)
+        async def update(db: _DB) -> None:
+            root_status = await db.root(owner, share=is_child)
+            run = await db.run(run_id)
             if run["root_id"] != owner[0]:
                 raise ClaimLost("run belongs to a different root")
             if run["status"] in _TERMINAL and all(run.get(k) == v for k, v in fields.items()):
@@ -796,7 +604,7 @@ class RunStore:
                 raise ClaimLost("root cancellation has begun")
             if not is_child and run.get("pending_failure") is not None:
                 if status == "failed":
-                    db.finish_failure(run, fields["finished_at"])
+                    await db.finish_failure(run, fields["finished_at"])
                     return
                 if status in ("cancelling", "cancelled"):
                     return
@@ -804,34 +612,31 @@ class RunStore:
                     raise ClaimLost("root already has a committed failure")
             run.update(fields)
             if status not in _TERMINAL:
-                db.write_run(run)
+                await db.write_run(run)
                 return
-            db.terminalize(run)
+            await db.terminalize(run)
             if not is_child and status in ("failed", "cancelled"):
-                db.cancel_descendants(run_id, run["finished_at"])
+                await db.cancel_descendants(run_id, run["finished_at"])
 
         await self._transaction(update)
 
     async def finish_failure(self, root_id: str, owner: Owner, finished_at: float) -> Record:
-        def finish(db: _DB) -> Record:
-            status = db.root(owner)
+        async def finish(db: _DB) -> Record:
+            status = await db.root(owner)
             if owner[0] != root_id:
                 raise ClaimLost("run belongs to a different root")
-            root = db.run(root_id)
+            root = await db.run(root_id)
             if status == "failed":
                 return root
             if status in ("succeeded", "cancelled"):
                 raise ClaimLost("run is already terminal")
-            return db.finish_failure(root, finished_at)
+            return await db.finish_failure(root, finished_at)
 
         return await self._transaction(finish)
 
     async def attempt(self, run_id: str, node_id: str, attempt: int) -> Record | None:
-        def get(db: _DB) -> Record | None:
-            row = db.execute(
-                "SELECT record, payload FROM flow_node_runs WHERE run_id = ? AND node_id = ? AND attempt = ?",
-                (run_id, node_id, attempt),
-            ).fetchone()
+        async def get(db: _DB) -> Record | None:
+            row = await db.tx.attempt((run_id, node_id, attempt))
             if row is None:
                 return None
             return _read(row[0]) | (_read(row[1]) if row[1] is not None else {})
@@ -843,33 +648,27 @@ class RunStore:
             raise ValueError("cannot update attempt identity fields")
         is_failure = fields.get("status") == "failed"
 
-        def put(db: _DB) -> None:
-            if db.root(owner, share=not is_failure) != "running":
+        async def put(db: _DB) -> None:
+            if await db.root(owner, share=not is_failure) != "running":
                 raise ClaimLost("root is closed to new work")
             run: Record | None = None
             if run_id != owner[0]:
-                run = db.run(run_id)
+                run = await db.run(run_id)
                 if run["root_id"] != owner[0] or run["status"] != "running":
                     raise ClaimLost("run is inactive or belongs to a different root")
             key = run_id, node_id, attempt
-            row = db.execute(
-                "SELECT record, payload FROM flow_node_runs WHERE run_id = ? AND node_id = ? AND attempt = ?", key
-            ).fetchone()
+            row = await db.tx.attempt(key)
             record = dict(zip(_ATTEMPT_KEY, key)) if row is None else _read(row[0])
             payload = {} if row is None or row[1] is None else _read(row[1])
             for name, value in fields.items():
                 (payload if name in _PAYLOAD else record)[name] = value
-            db.execute(
-                """INSERT INTO flow_node_runs (run_id, node_id, attempt, record, payload) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (run_id, node_id, attempt) DO UPDATE SET record = excluded.record, payload = excluded.payload""",
-                (*key, _dump(record), _dump(payload) if payload else None),
-            )
+            await db.tx.save_attempt(key, _dump(record), _dump(payload) if payload else None)
 
             if is_failure:
-                root = db.run(owner[0])
+                root = await db.run(owner[0])
                 if root.get("pending_failure") is None:
                     root["pending_failure"] = {"run_id": run_id, "node_id": node_id, "error": fields["error"]}
-                    db.write_run(root)
+                    await db.write_run(root)
 
         await self._transaction(put)
 
@@ -877,23 +676,10 @@ class RunStore:
         return await self._transaction(lambda db: db.attempts(run_id))
 
     async def attempts_with_payload(self, run_id: str) -> list[Record]:
-        def load(db: _DB) -> list[Record]:
-            rows = db.execute(
-                "SELECT record, payload FROM flow_node_runs WHERE run_id = ? ORDER BY node_id, attempt", (run_id,)
-            )
-            return [_read(record) | (_read(payload) if payload is not None else {}) for record, payload in rows]
-
-        return await self._transaction(load)
+        return await self._transaction(lambda db: db.attempts(run_id, True))
 
     async def children(self, run_id: str) -> list[Record]:
-        def get(db: _DB) -> list[Record]:
-            rows = db.execute(
-                "SELECT record FROM flow_runs WHERE parent_id = ? ORDER BY parent_node, parent_attempt, item_index",
-                (run_id,),
-            )
-            return [_read(row[0]) for row in rows]
-
-        return await self._transaction(get)
+        return [_read(row) for row in await self._transaction(lambda db: db.tx.children(run_id))]
 
 
 def open_store(url: str, *, pool_size: int = 4) -> RunStore:

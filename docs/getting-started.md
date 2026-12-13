@@ -16,11 +16,12 @@ Or with `pip`:
 pip install spater
 ```
 
+Postgres workflow storage ships in the base wheel. Existing `spater[flow-postgres]` requirements continue to work.
+
 ### Optional extras
 
 | Extra | Purpose | Install (`uv`) | Install (`pip`) |
 | --- | --- | --- | --- |
-| `flow-postgres` | Postgres store for `spater.flow` DAG runs (`psycopg>=3.2`) | `uv add "spater[flow-postgres]"` | `pip install "spater[flow-postgres]"` |
 | `metrics` | Prometheus collector (`spater.metrics.QueueMetricsCollector`) | `uv add "spater[metrics]"` | `pip install "spater[metrics]"` |
 | `otel` | OpenTelemetry tracing (`spater.otel.instrument`) | `uv add "spater[otel]"` | `pip install "spater[otel]"` |
 

@@ -10,7 +10,7 @@ Spater selects its storage backend automatically from the broker URL passed to `
 | Persistence | Redis RDB / AOF | PostgreSQL ACID tables | In-process only (non-persistent) |
 | Transactional enqueue with app data | No | Yes (`enqueue_statement`) | No |
 | Go asynq / `asynqmon` / `asynq` CLI | Yes (asynq v0.26 wire-compatible) | No | No |
-| `spater.flow` durable DAG store | No | Yes (`spater[flow-postgres]`) | Yes (built-in SQLite `:memory:`) |
+| `spater.flow` durable DAG store | No | Yes (built in) | Yes (built-in SQLite `:memory:`) |
 | Wakeup mechanism | Polling (`task_check_interval`) | `LISTEN`/`NOTIFY` + polling fallback | In-process `Notify` + virtual clock |
 | Throughput (no-op tasks/s/worker) | ~20k/s | ~7k/s (shared commit when batching) | Memory-speed |
 
@@ -69,7 +69,7 @@ TLS uses Mozilla root certificates via `rustls` with Postgres's default `sslmode
 - Each Rust Postgres backend (`PgRdb`) uses a `deadpool-postgres` pool defaulting to **`pool_size=16`** (plus 1 dedicated `LISTEN` connection when a worker starts).
 - `Asynq(url, pool_size=...)` creates a single shared `_core.Backend` lazily and reuses it across `app.client`, `app.inspector`, `app.worker()`, and `app.scheduler()` automatically (as long as they use the app's URL without overriding `pool_size`).
 - Standalone `Client`, `Inspector`, `Worker`, and `Scheduler` constructors also accept `pool_size=`.
-- For `spater.flow`, `Runner(url, pool_size=4)` and `FlowQueue(app, ..., pool_size=4)` open a separate `psycopg` pool (default `4` connections) for the `flow_*` tables.
+- For `spater.flow`, `Runner(url, pool_size=4)` and `FlowQueue(app, ..., pool_size=4)` open a separate `deadpool-postgres` pool (default `4` connections) for the `flow_*` tables.
 
 ### Schema management
 

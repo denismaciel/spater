@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-version = "0.7.0"
+version = "0.8.0"
 keywords = [
     "task-queue",
     "asynq",
@@ -46,7 +46,8 @@ Issues = "https://github.com/denismaciel/spater/issues"
 Releases = "https://github.com/denismaciel/spater/releases"
 
 [project.optional-dependencies]
-flow-postgres = ["psycopg>=3.2"]
+# Compatibility extra. PostgreSQL flow support is built into the native wheel.
+flow-postgres = []
 metrics = ["prometheus-client>=0.20"]
 otel = ["opentelemetry-api>=1.25"]
 

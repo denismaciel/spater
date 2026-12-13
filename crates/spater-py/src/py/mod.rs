@@ -15,6 +15,7 @@ mod broker;
 mod client;
 mod engine;
 mod errors;
+mod flow;
 mod inspector;
 mod rate;
 mod scheduler;
@@ -112,6 +113,8 @@ pub(crate) fn resolve_rdb(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBackend>()?;
+    m.add_class::<flow::Store>()?;
+    m.add_class::<flow::Transaction>()?;
     engine::register(m)?;
     errors::register(m)?;
     base::register(m)?;

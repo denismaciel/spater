@@ -7,6 +7,7 @@
 //! Tasks are still stored as encoded asynq `TaskMessage`s, so everything
 //! above this layer is shared with the Redis backend.
 
+pub mod flow;
 mod groups;
 mod inspect;
 mod listener;
@@ -54,6 +55,26 @@ fn tls() -> MakeRustlsConnect {
     TLS.clone()
 }
 
+fn pool(
+    config: &Config,
+    tls: &MakeRustlsConnect,
+    max_size: usize,
+    recycling_method: RecyclingMethod,
+) -> Result<Pool> {
+    let manager = Manager::from_config(
+        config.clone(),
+        tls.clone(),
+        ManagerConfig { recycling_method },
+    );
+    Pool::builder(manager)
+        .max_size(max_size)
+        .runtime(Runtime::Tokio1)
+        .create_timeout(Some(Duration::from_secs(5)))
+        .wait_timeout(Some(Duration::from_secs(10)))
+        .build()
+        .map_err(|e| Error::Postgres(e.to_string()))
+}
+
 pub struct PgRdb {
     pool: Pool,
     config: Config,
@@ -81,20 +102,7 @@ impl PgRdb {
         };
         let config: Config = url.parse()?;
         let tls = tls();
-        let manager = Manager::from_config(
-            config.clone(),
-            tls.clone(),
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
-        let pool = Pool::builder(manager)
-            .max_size(max_size)
-            .runtime(Runtime::Tokio1)
-            .create_timeout(Some(Duration::from_secs(5)))
-            .wait_timeout(Some(Duration::from_secs(10)))
-            .build()
-            .map_err(|e| Error::Postgres(e.to_string()))?;
+        let pool = pool(&config, &tls, max_size, RecyclingMethod::Fast)?;
         let rdb = Self {
             pool,
             config,

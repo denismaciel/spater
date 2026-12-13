@@ -16,9 +16,9 @@ uv add spater
 pip install spater
 ```
 
-Optional extras:
+Postgres workflow storage is built in. The `flow-postgres` extra remains available for compatibility and installs no additional packages.
 
-- `uv add "spater[flow-postgres]"` — Postgres store for `spater.flow` DAG runs
+Optional extras:
 - `uv add "spater[metrics]"` — Prometheus collector (`spater.metrics.QueueMetricsCollector`)
 - `uv add "spater[otel]"` — OpenTelemetry tracing (`spater.otel.instrument`)
 
@@ -117,7 +117,7 @@ Key properties:
 - **Static validation at definition time:** `Job` checks `Ref` scopes, parameter and return types, exhaustive `branch` cases, `PerWorker` / `PerStep` providers, retries, and serializability immediately, capturing a read-only snapshot for `job.to_json()`, `job.version`, and `job.graph()`.
 - **Concurrency and control flow:** independent steps run concurrently up to `concurrency`; pass `after=` for ordering without a data dependency. Supports `branch`, `map`, `sleep`, `Retry(on=..., max=..., after=...)` (for raised exceptions or returned outcomes), and `meta={...}` step hints.
 - **Durable resumption and idempotency:** each step commits its typed output on completion; redelivery skips committed steps and repeats interrupted ones with the same `ctx.idempotency_key` and original deadline. Pass a deterministic `run_id=` (with `on_duplicate="fail"` or `"use_existing"`) for idempotent starts, `runner.cancel(run_id)` to cancel live runs, `runner.graph(run_id)` for the saved graph, and `runner.rerun(job, run_id)` for a fresh linked run.
-- **Direct or queued execution:** run directly via `Runner` against `memory://<name>` or a Postgres DSN (`spater[flow-postgres]`), or dispatch through a Spater worker with `queue = FlowQueue(app, [ARCHIVED_REPORT])` (`await queue.enqueue(...)`, `await queue.aclose()` on shutdown). Both accept `executor=` (`StepExecutor`, default `LocalExecutor`), `middleware=` / `@runner.middleware`, `on_error=` / `@runner.on_error`, and `pool_size=`.
+- **Direct or queued execution:** run directly via `Runner` against `memory://<name>` or a Postgres DSN, or dispatch through a Spater worker with `queue = FlowQueue(app, [ARCHIVED_REPORT])` (`await queue.enqueue(...)`, `await queue.aclose()` on shutdown). Both accept `executor=` (`StepExecutor`, default `LocalExecutor`), `middleware=` / `@runner.middleware`, `on_error=` / `@runner.on_error`, and `pool_size=`.
 
 See [examples/flows/jobs.py](examples/flows/jobs.py) and [examples/flows/GRAPHS.md](examples/flows/GRAPHS.md). A local web console for inspecting runs and launching workflows is included in the repository; see [docs/development.md#workflow-operations-center](docs/development.md#workflow-operations-center).
 

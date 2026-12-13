@@ -28,7 +28,8 @@ Editable sync compiles the extension into the source tree; rerun `uv sync --rein
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust engine and PyO3 bindings (`_core`) |
+| `src/` | Rust engine |
+| `crates/spater-py/` | PyO3 bindings (`_core`) |
 | `src/rdb/lua/` | Redis Lua scripts |
 | `src/rdb/pg/` | Postgres backend and SQL schema |
 | `src/rdb/memory.rs` | In-process memory broker |
@@ -36,6 +37,8 @@ Editable sync compiles the extension into the source tree; rerun `uv sync --rein
 | `interop/go/` | Small Go program used by tests to verify compatibility with Go asynq |
 | `examples/flows/` | Example DAG definitions and generated graphs |
 | `ops/` | Local workflow operations center (Rust Axum API + TanStack Start UI) |
+
+The PostgreSQL tests use psycopg as an independent client to inspect database state and exercise transactional enqueue. The installed workflow engine needs neither psycopg nor libpq.
 
 ## Workflow operations center
 
@@ -78,7 +81,7 @@ npm --prefix ops/web run test:e2e
 Each GitHub release includes `SHA256SUMS` and an `index.html` flat package index with hashed wheel links:
 
 ```sh
-uv pip install --no-index --find-links 'https://github.com/denismaciel/spater/releases/download/v0.7.0/index.html' 'spater==0.7.0'
+uv pip install --no-index --find-links 'https://github.com/denismaciel/spater/releases/download/v0.8.0/index.html' 'spater==0.8.0'
 ```
 
 Note: the distribution, Python import, and CLI are `spater` (legacy aliases were removed). Existing PostgreSQL storage identifiers (`pyasynq_tasks`) remain unchanged so upgrades preserve queued tasks.
