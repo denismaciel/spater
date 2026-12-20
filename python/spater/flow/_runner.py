@@ -12,7 +12,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from spater.inspector import Inspector
@@ -37,7 +37,7 @@ from ._run_calls import Env, Stored, call_sync, stored_inputs
 from ._run_store import ClaimLost, InputConflict, ObsoleteDelivery, PendingWake, open_store
 from ._run_tasks import settle
 from ._run_values import canonical_input, decode, encode, preview, selected_type
-from ._types import ListOf, NoneType, Ty, assert_never, normalize, ref
+from ._types import Failed, NoneType, Succeeded, Ty, assert_never, branch_class, normalize, ref
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -46,21 +46,7 @@ log = logging.getLogger(__name__)
 
 InT = TypeVar("InT")
 OutT = TypeVar("OutT")
-OutT_co = TypeVar("OutT_co", covariant=True)
 T = TypeVar("T")
-
-
-@dataclass(frozen=True)
-class Succeeded(Generic[OutT_co]):
-    run_id: str
-    value: OutT_co
-
-
-@dataclass(frozen=True)
-class Failed:
-    run_id: str
-    node_id: str
-    reason: str
 
 
 @dataclass(frozen=True)
@@ -409,20 +395,32 @@ class Runner:
             return result
         except asyncio.CancelledError:
             if work is not None:
-                admission.result().stopping = True
+                admission.result().stopping.set()
             await settle(cancel_and_drain())
             raise
 
 
 class _Execution:
-    def __init__(self, runner: Runner, owner: tuple[str, int], queued: bool) -> None:
+    def __init__(
+        self,
+        runner: Runner,
+        owner: tuple[str, int],
+        queued: bool,
+        *,
+        parent: _Execution | None = None,
+        boundary: str | None = None,
+    ) -> None:
         self.runner = runner
         self.store = runner.store
         self.owner = owner
         self.queued = queued
-        self.slots = asyncio.Semaphore(runner.concurrency)
-        self.child_admissions = asyncio.Semaphore(runner.concurrency)
-        self.stopping = False
+        # A settled child owns its failure state but shares the root claim, capacity and cancellation.
+        self.boundary = owner[0] if boundary is None else boundary
+        self.slots: asyncio.Semaphore = asyncio.Semaphore(runner.concurrency) if parent is None else parent.slots
+        self.child_admissions: asyncio.Semaphore = (
+            asyncio.Semaphore(runner.concurrency) if parent is None else parent.child_admissions
+        )
+        self.stopping: asyncio.Event = asyncio.Event() if parent is None else parent.stopping
         self.failure: _Failure | None = None
         self._attempts: dict[str, dict[tuple[str, int], dict[str, Any]]] = {}
 
@@ -432,7 +430,7 @@ class _Execution:
     def admitting(self) -> None:
         if self.failure is not None:
             raise self.failure
-        if self.stopping:
+        if self.stopping.is_set():
             raise asyncio.CancelledError
 
     async def job(
@@ -445,7 +443,7 @@ class _Execution:
     ) -> Succeeded[OutT] | Failed | Parked:
         row = initial_row if initial_row is not None else await self.store.get(identity)
         output_ty = normalize(job.output)
-        if identity == self.owner[0] and row.get("pending_failure"):
+        if identity == self.boundary and row.get("pending_failure"):
             row = await self.store.finish_failure(identity, self.owner, self.clock())
         if row["status"] == "succeeded":
             return Succeeded(identity, decode(row["result"], output_ty))
@@ -480,7 +478,7 @@ class _Execution:
             if job._on_fail is not None:
                 await self._run_on_fail(job, identity, job._on_fail, env, failure)
             self._attempts.pop(identity, None)
-            if identity != self.owner[0]:
+            if identity != self.boundary:
                 raise
             row = await self.store.finish_failure(identity, self.owner, self.clock())
             return Failed(identity, row["node_id"], row["error"])
@@ -494,7 +492,7 @@ class _Execution:
         return self._attempts[identity].get((node, attempt))
 
     async def put(self, identity: str, node: str, attempt: int, **fields: Any) -> None:
-        await self.store.put_attempt(identity, node, attempt, fields, self.owner)
+        await self.store.put_attempt(identity, node, attempt, fields, self.owner, failure_root=self.boundary)
         bucket = self._attempts.setdefault(identity, {})
         key = (node, attempt)
         existing = bucket.get(key)
@@ -665,10 +663,18 @@ class _Execution:
                 raise await self.fail(identity, node.id, 1, node.reason)
         assert_never(node)
 
+    async def child_outcome(
+        self, node: _CallNode | _MapNode, child: str, initial_row: dict[str, Any] | None
+    ) -> Succeeded[Any] | Failed | Parked:
+        execution = self
+        if node.settled:
+            execution = _Execution(self.runner, self.owner, self.queued, parent=self, boundary=child)
+        return await execution.job(node.job, child, initial_row=initial_row, fresh=initial_row is not None)
+
     async def call_node(self, identity: str, node: _CallNode, env: Env) -> Stored | None | Parked:
         row = await self.begin(identity, node.id, 1)
         if row["status"] == "succeeded":
-            return None if node.job.output is None else Stored(node.returns, row["output"])
+            return None if node.returns == Ty.of(NoneType) else Stored(node.returns, row["output"])
         child = str(uuid5(NAMESPACE_URL, json.dumps([identity, node.id, 1])))
         if node.arg is None:
             encoded_arg = encode(None, normalize(None))
@@ -689,12 +695,15 @@ class _Execution:
                 index=0,
             )
         initial_row = {"id": child, "status": "running", "input": encoded_arg} if created else None
-        outcome = await self.job(node.job, child, initial_row=initial_row, fresh=created)
+        outcome = await self.child_outcome(node, child, initial_row)
         if isinstance(outcome, Parked):
             return outcome
-        if isinstance(outcome, Failed):
+        if node.settled:
+            encoded = encode(outcome, node.returns)
+        elif isinstance(outcome, Failed):
             raise await self.fail(identity, node.id, 1, f"child {child}, {outcome.node_id}: {outcome.reason}")
-        encoded = encode(outcome.value, node.returns) if node.job.output is not None else encode(None, normalize(None))
+        else:
+            encoded = encode(outcome.value, node.returns)
         await self.put(
             identity,
             node.id,
@@ -851,7 +860,7 @@ class _Execution:
             self.admitting()
             started = self.clock()
             subject_val = decode(subject_stored.encoded, node.subject._ty)
-            chosen_cls = next(iter(selected_type(subject_val, node.subject._ty).alts))
+            chosen_cls = branch_class(next(iter(selected_type(subject_val, node.subject._ty).alts)))
             finished = self.clock()
             await self.put(
                 identity,
@@ -865,7 +874,8 @@ class _Execution:
             )
 
         arm_scope = node.arms[chosen_cls]
-        arm_env = {**env, (arm_scope.scope_id, "$case"): Stored(Ty.of(chosen_cls), subject_stored.encoded)}
+        atom = next(a for a in node.subject._ty.alts if branch_class(a) is chosen_cls)
+        arm_env = {**env, (arm_scope.scope_id, "$case"): Stored(Ty.of(atom), subject_stored.encoded)}
         result = await self.scope(job, identity, arm_scope, arm_env)
         if isinstance(result, Parked):
             return result
@@ -945,12 +955,12 @@ class _Execution:
 
     async def map_node(self, job: Job[Any, Any], identity: str, node: _MapNode, env: Env) -> Stored | None | Parked:
         row = self._cached_attempt(identity, node.id, 1)
-        ty = Ty.of(ListOf(normalize(node.job.output)))
+        ty = node.returns
         if row is not None:
             if row["status"] == "failed":
                 raise _Failure(node.id, str(row["error"]))
             if row["status"] == "succeeded":
-                return None if node.job.output is None else Stored(ty, row["output"])
+                return None if ty == Ty.of(NoneType) else Stored(ty, row["output"])
         items_ty = node.items._ty
         if row is None or "manifest" not in row:
             try:
@@ -975,7 +985,7 @@ class _Execution:
         results = await self.map_children(identity, node, items)
         if isinstance(results, Parked):
             return results
-        encoded = encode(results, ty) if node.job.output is not None else encode(None, normalize(None))
+        encoded = encode(None if ty == Ty.of(NoneType) else results, ty)
         await self.put(
             identity,
             node.id,
@@ -986,12 +996,12 @@ class _Execution:
             preview=preview(encoded, self.runner.preview_bytes),
             finished_at=self.clock(),
         )
-        return None if node.job.output is None else Stored(ty, encoded)
+        return None if ty == Ty.of(NoneType) else Stored(ty, encoded)
 
     async def map_children(self, identity: str, node: _MapNode, items: list[Any]) -> list[Any] | Parked:
         item_ty = normalize(node.job.input)
 
-        async def drive(index: int, fresh: bool) -> Succeeded[Any] | Parked:
+        async def drive(index: int, fresh: bool) -> Succeeded[Any] | Failed | Parked:
             child = str(uuid5(NAMESPACE_URL, json.dumps([identity, node.id, 1, index])))
             initial_row: dict[str, Any] | None = None
             created = False
@@ -1011,14 +1021,16 @@ class _Execution:
                     )
                     if created:
                         initial_row = {"id": child, "status": "running", "input": encoded_item}
-            outcome = await self.job(node.job, child, initial_row=initial_row, fresh=created)
-            if isinstance(outcome, Failed):
+            outcome = await self.child_outcome(node, child, initial_row)
+            if not node.settled and isinstance(outcome, Failed):
                 raise await self.fail(identity, node.id, 1, f"child {child}, {outcome.node_id}: {outcome.reason}")
             return outcome
 
         limit = node.max_parallel or len(items)
         children = await self.drive_group(identity, len(items), min(self.runner.concurrency, limit), limit, drive)
-        return children if isinstance(children, Parked) else [child.value for child in children]
+        if isinstance(children, Parked) or node.settled:
+            return children
+        return [child.value for child in children if isinstance(child, Succeeded)]
 
     async def drive_group(
         self, identity: str, count: int, drives: int, limit: int, drive: Callable[[int, bool], Awaitable[T | Parked]]

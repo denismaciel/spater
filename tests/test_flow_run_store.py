@@ -401,3 +401,25 @@ async def test_park_racing_same_task_redelivery_has_one_owner(url: str, reclaim_
     else:
         assert claimed == PendingWake(42) and parked is None
         assert isinstance(await store.claim_delivery("root", "next"), int)
+
+
+async def test_settled_failure_is_fenced_and_recovered_inside_child(url: str) -> None:
+    store = open_store(url)
+    await store.create(run("root"), DEFINITION)
+    old = ("root", await store.claim("root"))
+    await store.create(run("child", parent="root"), DEFINITION, owner=old)
+    await store.create(run("leaf", parent="child"), DEFINITION, owner=old)
+    await store.create(run("sibling", parent="root", index=1), DEFINITION, owner=old)
+    await store.put_attempt("leaf", "work", 1, {"status": "failed", "error": "broken"}, old, failure_root="child")
+    assert "pending_failure" not in await store.get("root")
+    replacement = open_store(url)
+    owner = ("root", await replacement.claim("root"))
+    with pytest.raises(ClaimLost):
+        await store.finish_failure("child", old, 3.0)
+    child = await replacement.finish_failure("child", owner, 4.0)
+    assert child["status"] == "failed" and "broken" in child["error"]
+    assert (await replacement.get("leaf"))["status"] == "failed"
+    for run_id in ("root", "sibling"):
+        assert (await replacement.get(run_id))["status"] == "running"
+    await replacement.aclose()
+    await store.aclose()

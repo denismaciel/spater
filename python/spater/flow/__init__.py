@@ -35,7 +35,8 @@ from ._nodes import (
 )
 from ._ops import ApiError, Operations
 from ._run_queue import FlowQueue
-from ._runner import Failed, Runner, Succeeded
+from ._runner import Runner
+from ._types import Failed, Succeeded
 
 __all__ = [
     "ApiError",

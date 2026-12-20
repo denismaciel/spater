@@ -81,7 +81,7 @@ npm --prefix ops/web run test:e2e
 Each GitHub release includes `SHA256SUMS` and an `index.html` flat package index with hashed wheel links:
 
 ```sh
-uv pip install --no-index --find-links 'https://github.com/denismaciel/spater/releases/download/v0.8.0/index.html' 'spater==0.8.0'
+uv pip install --no-index --find-links 'https://github.com/denismaciel/spater/releases/download/v0.9.0/index.html' 'spater==0.9.0'
 ```
 
 Note: the distribution, Python import, and CLI are `spater` (legacy aliases were removed). Existing PostgreSQL storage identifiers (`pyasynq_tasks`) remain unchanged so upgrades preserve queued tasks.

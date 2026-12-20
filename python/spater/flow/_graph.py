@@ -139,12 +139,14 @@ def project(job: Job[Any, Any]) -> Graph:
                         add_edge(src, node.id, lbl)
                     exits_by_id[node.id] = [(node.id, None)]
                 case _MapNode():
-                    nodes.append(GraphNode(node.id, "map", f"{node.id} ⇉ {node.job.name}"))
+                    label = "map_settled " if node.settled else ""
+                    nodes.append(GraphNode(node.id, "map", f"{label}{node.id} ⇉ {node.job.name}"))
                     for src, lbl in incoming:
                         add_edge(src, node.id, lbl)
                     exits_by_id[node.id] = [(node.id, None)]
                 case _CallNode():
-                    nodes.append(GraphNode(node.id, "call", f"{node.id} → {node.job.name}"))
+                    label = "try_call " if node.settled else ""
+                    nodes.append(GraphNode(node.id, "call", f"{label}{node.id} → {node.job.name}"))
                     for src, lbl in incoming:
                         add_edge(src, node.id, lbl)
                     exits_by_id[node.id] = [(node.id, None)]

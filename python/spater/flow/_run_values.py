@@ -17,7 +17,7 @@ import uuid
 from collections import deque
 from typing import Any
 
-from ._types import ListOf, NoneType, Ty, normalize
+from ._types import ListOf, NoneType, Succeeded, SuccessOf, Ty, normalize
 
 _ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 _SORTED_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False, sort_keys=True)
@@ -68,6 +68,8 @@ def _require(condition: bool, path: str, message: str) -> None:
 def _runtime_type(atom: Any) -> Any:
     if isinstance(atom, typing.NewType):
         return _runtime_type(atom.__supertype__)
+    if isinstance(atom, SuccessOf):
+        return Succeeded
     if isinstance(atom, ListOf):
         return list
     origin = typing.get_origin(atom)
@@ -208,6 +210,8 @@ class _Codec:
             if value is None:
                 return None
             raise RunValueError(f"{path or '/'}: expected None, got {type(value).__name__}")
+        if isinstance(atom, SuccessOf):
+            return self._record(value, Succeeded, path, {"run_id": Ty.of(str), "value": atom.item})
         if isinstance(atom, ListOf):
             _require(isinstance(value, list), path, "expected a list")
             return [self.value(item, atom.item, _child(path, i)) for i, item in enumerate(value)]
@@ -316,7 +320,9 @@ class _Codec:
         if cls not in self.fields:
             hints = typing.get_type_hints(cls)
             self.fields[cls] = {f.name: normalize(hints[f.name]) for f in dataclasses.fields(cls)}
-        fields = self.fields[cls]
+        return self._record(value, cls, path, self.fields[cls])
+
+    def _record(self, value: Any, cls: Any, path: str, fields: dict[str, Ty]) -> Any:
         if self.reading:
             _require(
                 isinstance(value, dict) and value.keys() == fields.keys(), path, f"fields do not match {cls.__name__}"

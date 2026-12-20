@@ -17,14 +17,18 @@ from spater.context import Context
 
 from ._types import (
     CallMode,
+    Failed,
     ListOf,
     NoneType,
     Sig,
     SigError,
     Signatures,
+    Succeeded,
+    SuccessOf,
     Ty,
     Unsupported,
     assignable,
+    branch_class,
     describe,
     normalize,
     plain_class,
@@ -167,6 +171,7 @@ class _MapNode:
     after: tuple[str, ...]
     deps: tuple[str, ...]
     returns: Ty
+    settled: bool
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,7 @@ class _CallNode:
     after: tuple[str, ...]
     deps: tuple[str, ...]
     returns: Ty
+    settled: bool
 
 
 @dataclass(frozen=True)
@@ -665,6 +671,27 @@ class Builder:
         after: After = None,
     ) -> Ref[Any]:
         """Run a single child invocation of `job` and return its output Ref."""
+        return self._call(job, arg, name, after, settled=False)
+
+    @overload
+    def try_call(
+        self, job: Job[None, ChildOutT], arg: None = None, *, name: str | None = None, after: After = None
+    ) -> Ref[Succeeded[ChildOutT] | Failed]: ...
+
+    @overload
+    def try_call(
+        self, job: Job[ItemT, ChildOutT], arg: Ref[ItemT], *, name: str | None = None, after: After = None
+    ) -> Ref[Succeeded[ChildOutT] | Failed]: ...
+
+    def try_call(
+        self, job: Job[Any, Any], arg: Ref[Any] | None = None, *, name: str | None = None, after: After = None
+    ) -> Ref[Any]:
+        """Run a child and return its terminal outcome, isolating failure from this job."""
+        return self._call(job, arg, name, after, settled=True)
+
+    def _call(
+        self, job: Job[Any, Any], arg: Ref[Any] | None, name: str | None, after: After, *, settled: bool
+    ) -> Ref[Any]:
         fallback = f"call_{job.name}" if isinstance(job, Job) else "call"
         node_id = self._state.register_name(name, fallback)
         self._check_reachable(node_id)
@@ -692,12 +719,15 @@ class Builder:
                             f"child job {job.name!r} expects {normalize(job.input)}, got {checked_arg._ty}",
                         )
         deps.extend(after_deps)
-        returns = Ty.of(NoneType) if job.output is None else normalize(job.output)
+        returns = normalize(job.output)
+        if settled:
+            returns = Ty.of(SuccessOf(returns), Failed)
         self._nodes.append(
             _CallNode(
                 id=node_id,
                 job=job,
                 arg=checked_arg,
+                settled=settled,
                 after=after_ids,
                 deps=tuple(dict.fromkeys(deps)),
                 returns=returns,
@@ -776,6 +806,30 @@ class Builder:
         after: After = None,
     ) -> Ref[Any]:
         """Run one child invocation of `job` per element of `items` and join outputs in order."""
+        return self._map(job, items, max_parallel, name, after, settled=False)
+
+    def map_settled(
+        self,
+        job: Job[ItemT, ChildOutT],
+        items: Ref[list[ItemT]],
+        *,
+        max_parallel: int | None = None,
+        name: str | None = None,
+        after: After = None,
+    ) -> Ref[list[Succeeded[ChildOutT] | Failed]]:
+        """Join every child's terminal outcome in input order, including failed children."""
+        return self._map(job, items, max_parallel, name, after, settled=True)
+
+    def _map(
+        self,
+        job: Job[Any, Any],
+        items: Ref[Any],
+        max_parallel: int | None,
+        name: str | None,
+        after: After,
+        *,
+        settled: bool,
+    ) -> Ref[Any]:
         fallback = f"map_{job.name}" if isinstance(job, Job) else "map"
         node_id = self._state.register_name(name, fallback)
         self._check_reachable(node_id)
@@ -798,13 +852,17 @@ class Builder:
                     "map-item-mismatch", node_id, f"items are {atom.item} but child takes {describe(job.input)}"
                 )
         deps.extend(after_deps)
-        returns = Ty.of(NoneType) if job.output is None else Ty.of(ListOf(normalize(job.output)))
+        if settled:
+            returns = Ty.of(ListOf(Ty.of(SuccessOf(normalize(job.output)), Failed)))
+        else:
+            returns = Ty.of(NoneType) if job.output is None else Ty.of(ListOf(normalize(job.output)))
         if checked_items is not None:
             self._nodes.append(
                 _MapNode(
                     id=node_id,
                     job=job,
                     items=checked_items,
+                    settled=settled,
                     max_parallel=max_parallel,
                     after=after_ids,
                     deps=tuple(dict.fromkeys(deps)),
@@ -896,9 +954,11 @@ class Builder:
             self._state.add("bad-branch", node_id, "cases must be a non-empty mapping of type to arm builder")
             return self._ref(node_id, Ty.of(NoneType), node_id)
 
+        case_types: dict[type[Any], Ty] = {}
         outcomes: set[type[Any]] | None = None
         if checked is not None:
-            alts = list(checked._ty.alts)
+            alts = [branch_class(a) for a in checked._ty.alts]
+            case_types = {branch_class(a): Ty.of(a) for a in checked._ty.alts}
             if not all(plain_class(a) for a in alts):
                 self._state.add(
                     "branch-bad-outcome", node_id, f"cannot branch on {checked._ty}; outcomes must be distinct classes"
@@ -924,7 +984,7 @@ class Builder:
                 continue
             arm_scope_id = self._state.next_scope()
             arm_builder = Builder(self._state, arm_scope_id, self._visible_scopes)
-            case_ty = Ty.of(case_cls) if plain_class(case_cls) else Ty.of(NoneType)
+            case_ty = case_types.get(case_cls, Ty.of(NoneType))
             case_ref = arm_builder._ref("$case", case_ty, describe(case_cls))
             result = arm_fn(arm_builder, case_ref)
             if arm_builder._terminated:
@@ -1133,6 +1193,8 @@ def _ty_to_annotation(ty: Ty) -> Any:
 
 
 def _atom_to_annotation(atom: Any) -> Any:
+    if isinstance(atom, SuccessOf):
+        return GenericAlias(Succeeded, (_ty_to_annotation(atom.item),))
     if isinstance(atom, ListOf):
         return GenericAlias(list, (_ty_to_annotation(atom.item),))
     return atom

@@ -108,6 +108,36 @@ rec = f.step(q.compare, sub, quotes)
 - **Child failure:** if any mapped child fails, the map node fails and remaining active children are cancelled.
 - **Single child job (`f.call`):** use `f.call(child_job, arg)` (or `f.call(child_job)` when the child takes no input) to invoke a reusable sub-job once.
 
+### Handling child failures
+
+Use `f.try_call(job, arg)` when the parent can continue after a child fails. The output is
+`Ref[Succeeded[T] | Failed]`. Use `f.map_settled(job, items, max_parallel=4)` for a batch.
+It joins all children in input order as `Ref[list[Succeeded[T] | Failed]]`, including
+`Succeeded[None]` for children that return no value. An empty batch yields an empty list.
+
+```python
+from spater.flow import Builder, Failed, Job, Ref, Succeeded
+
+def collect(outcomes: list[Succeeded[Quote] | Failed]) -> list[Quote]:
+    return [outcome.value for outcome in outcomes if isinstance(outcome, Succeeded)]
+
+@Job.define("compare_available_quotes")
+def AVAILABLE(f: Builder, asks: Ref[list[CarrierAsk]]) -> Ref[list[Quote]]:
+    outcomes = f.map_settled(CARRIER_QUOTE, asks, max_parallel=4)
+    return f.step(collect, outcomes)
+```
+
+A single outcome can also drive `f.branch` with `Succeeded` and `Failed` as case keys.
+Each outcome has a `run_id`. Success carries `value`, and failure carries `node_id` and
+`reason`. Children run their own retries and failure handlers. A failed child remains
+failed in run history. The parent decides whether its own result is acceptable.
+
+Both operations share the parent's execution capacity and cancellation. The same
+`name`, `after`, and map admission rules as `call` and `map` apply. Redelivery restores
+terminal children. Cancellation and storage errors still interrupt execution.
+Use the original `call` or `map` for required work. Their failure behavior and definition
+digests are unchanged.
+
 ### Durable sleep (`f.sleep`)
 
 `f.sleep(duration, *args, kwargs=None, name=None, after=None)` pauses the branch for either a fixed positive `timedelta` or a synchronous, named, pure function returning `timedelta`:

@@ -106,6 +106,9 @@ def BATCH(f: Builder, day: Ref[Day]) -> Ref[list[Report]]:
     days = f.step(make_days, day)
     reports = f.map(NIGHTLY, days)
     assert_type(reports, Ref[list[Report]])
+    assert_type(f.try_call(NIGHTLY, day), Ref[Succeeded[Report] | Failed])
+    assert_type(f.try_call(PING), Ref[Succeeded[None] | Failed])
+    assert_type(f.map_settled(NIGHTLY, days), Ref[list[Succeeded[Report] | Failed]])
     return reports
 
 

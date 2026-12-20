@@ -122,7 +122,7 @@ def _node(node: _Node, sigs: Signatures) -> dict[str, Any]:
             return out
         case _CallNode():
             return {
-                "kind": "call",
+                "kind": "try_call" if node.settled else "call",
                 "id": node.id,
                 "arg": None if node.arg is None else node.arg._source,
                 "job": job_to_dict(node.job),
@@ -131,7 +131,7 @@ def _node(node: _Node, sigs: Signatures) -> dict[str, Any]:
             }
         case _MapNode():
             return {
-                "kind": "map",
+                "kind": "map_settled" if node.settled else "map",
                 "id": node.id,
                 "items": node.items._source,
                 "job": job_to_dict(node.job),

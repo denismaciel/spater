@@ -31,6 +31,32 @@ _OPAQUE = (dict, tuple, set, frozenset, collections.abc.Sequence, collections.ab
 _JSON_SCALARS = (NoneType, str, int, float, bool, dict, list, uuid.UUID, datetime.datetime, datetime.date)
 
 
+_OutT_co = typing.TypeVar("_OutT_co", covariant=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class Succeeded(typing.Generic[_OutT_co]):
+    run_id: str
+    value: _OutT_co
+
+
+@dataclasses.dataclass(frozen=True)
+class Failed:
+    run_id: str
+    node_id: str
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class SuccessOf:
+    item: Ty
+
+
+def branch_class(atom: Any) -> Any:
+    """Match on Succeeded at runtime, retaining its payload type in the arm."""
+    return Succeeded if isinstance(atom, SuccessOf) else atom
+
+
 class Unsupported(Exception):
     pass
 
@@ -85,6 +111,8 @@ def plain_class(value: Any) -> TypeGuard[type]:
 def _atom_text(atom: Any, full: bool) -> str:
     if atom is NoneType:
         return "None"
+    if isinstance(atom, SuccessOf):
+        return f"Succeeded[{atom.item.text(full=full)}]"
     if isinstance(atom, ListOf):
         return f"list[{atom.item.text(full=full)}]"
     if plain_class(atom) or isinstance(atom, typing.NewType):
@@ -105,6 +133,8 @@ def normalize(ann: Any) -> Ty:
         for arg in typing.get_args(ann):
             alts |= normalize(arg).alts
         return Ty(frozenset(alts))
+    if origin is Succeeded:
+        return Ty.of(SuccessOf(normalize(typing.get_args(ann)[0])))
     if origin is list:
         args = typing.get_args(ann)
         if len(args) != 1:
@@ -145,6 +175,8 @@ def _atom_fits(a: Any, b: Any) -> bool:
             b_args = typing.get_args(b)
             return all(any(type(x) is type(y) and x == y for y in b_args) for x in a_args)
         return all(_atom_fits(type(x), b) for x in a_args)
+    if isinstance(a, SuccessOf):
+        return isinstance(b, SuccessOf) and assignable(a.item, b.item)
     if isinstance(a, ListOf):
         return isinstance(b, ListOf) and assignable(a.item, b.item)
     if isinstance(a, typing.NewType):
@@ -169,7 +201,7 @@ def _storable(ty: Ty, parents: frozenset[type]) -> bool:
 
 
 def _atom_serializable(atom: Any, parents: frozenset[type]) -> bool:
-    if isinstance(atom, ListOf):
+    if isinstance(atom, (ListOf, SuccessOf)):
         return _storable(atom.item, parents)
     if isinstance(atom, typing.NewType):
         return _storable(normalize(atom.__supertype__), parents)

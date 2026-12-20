@@ -23,7 +23,7 @@ from ._nodes import FlowError, Job
 from ._run_queue import FlowQueue, _Delivery
 from ._run_store import Record
 from ._run_values import RunValueError, _Codec, decode, preview
-from ._types import ListOf, Ty, normalize, resolve
+from ._types import ListOf, SuccessOf, Ty, normalize, resolve
 
 if typing.TYPE_CHECKING:
     from typing_extensions import Self
@@ -101,6 +101,8 @@ def _example(ty: Ty, parents: tuple[Any, ...] = ()) -> Any:
             continue
         if isinstance(atom, typing.NewType):
             return _example(normalize(atom.__supertype__), (*parents, atom))
+        if isinstance(atom, SuccessOf):
+            return {"run_id": "", "value": _example(atom.item, (*parents, atom))}
         if isinstance(atom, ListOf) or atom in (list,):
             return []
         origin = typing.get_origin(atom)

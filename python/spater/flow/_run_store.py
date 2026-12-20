@@ -176,6 +176,19 @@ class _DB:
             descendant.update(status="cancelled", finished_at=finished_at)
             await self.terminalize(descendant)
 
+    async def cancel_subtree(self, parent_id: str, finished_at: float) -> None:
+        """Only cancel work below a failed isolated invocation, never its siblings."""
+        parents = [parent_id]
+        while parents:
+            for record in await self.tx.children(parents.pop()):
+                child = _read(record)
+                if child["status"] in ("succeeded", "cancelled"):
+                    continue
+                parents.append(child["id"])
+                if child["status"] not in _TERMINAL:
+                    child.update(status="cancelled", finished_at=finished_at)
+                    await self.terminalize(child)
+
     async def finish_failure(self, root: Record, finished_at: float) -> Record:
         failure = root.get("pending_failure")
         if failure is None:
@@ -191,7 +204,10 @@ class _DB:
             reason = f"child {current['id']}, {node_id}: {reason}"
             node_id = current["parent_node"]
             current = await self.run(current["parent_id"])
-        await self.cancel_descendants(root["id"], finished_at)
+        if root["id"] == root["root_id"]:
+            await self.cancel_descendants(root["id"], finished_at)
+        else:
+            await self.cancel_subtree(root["id"], finished_at)
         return current
 
 
@@ -623,12 +639,14 @@ class RunStore:
     async def finish_failure(self, root_id: str, owner: Owner, finished_at: float) -> Record:
         async def finish(db: _DB) -> Record:
             status = await db.root(owner)
-            if owner[0] != root_id:
-                raise ClaimLost("run belongs to a different root")
             root = await db.run(root_id)
-            if status == "failed":
+            if root["root_id"] != owner[0]:
+                raise ClaimLost("run belongs to a different root")
+            if root_id != owner[0] and status != "running":
+                raise ClaimLost("root is closed to new work")
+            if root["status"] == "failed":
                 return root
-            if status in ("succeeded", "cancelled"):
+            if root["status"] in ("succeeded", "cancelled"):
                 raise ClaimLost("run is already terminal")
             return await db.finish_failure(root, finished_at)
 
@@ -643,7 +661,9 @@ class RunStore:
 
         return await self._transaction(get)
 
-    async def put_attempt(self, run_id: str, node_id: str, attempt: int, fields: Record, owner: Owner) -> None:
+    async def put_attempt(
+        self, run_id: str, node_id: str, attempt: int, fields: Record, owner: Owner, *, failure_root: str | None = None
+    ) -> None:
         if any(key in fields for key in _ATTEMPT_KEY):
             raise ValueError("cannot update attempt identity fields")
         is_failure = fields.get("status") == "failed"
@@ -665,7 +685,9 @@ class RunStore:
             await db.tx.save_attempt(key, _dump(record), _dump(payload) if payload else None)
 
             if is_failure:
-                root = await db.run(owner[0])
+                root = await db.run(owner[0] if failure_root is None else failure_root)
+                if root["root_id"] != owner[0] or root["status"] != "running":
+                    raise ClaimLost("failure boundary is inactive or belongs to a different root")
                 if root.get("pending_failure") is None:
                     root["pending_failure"] = {"run_id": run_id, "node_id": node_id, "error": fields["error"]}
                     await db.write_run(root)
