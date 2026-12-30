@@ -308,6 +308,28 @@ Key `FlowQueue` details:
 - **Parked runs free workers:** when a run hits `f.sleep(...)` or a retry backoff, the delivery parks and schedules a continuation task for the wake time. Parked time does not count against `delivery_timeout`.
 - **Reconciliation:** `FlowQueue` registers a worker maintenance hook to detect archived or missing broker deliveries and mark orphaned runs failed.
 
+### Per-key serialization and coalescing
+
+Pass `concurrency_key=` to `FlowQueue.enqueue(...)` to guarantee at most one active run per key across all workers:
+
+```python
+def merge_batches(queued: Batch, incoming: Batch) -> Batch:
+    return Batch(items=list(dict.fromkeys([*queued.items, *incoming.items])))
+
+run_id = await queue.enqueue(
+    SYNC_WORKSPACE,
+    Batch(items=["doc-1"]),
+    concurrency_key=f"workspace:{workspace_id}",
+    coalesce=merge_batches,
+)
+```
+
+- **Leading-edge execution:** when no run is active for `concurrency_key`, the first enqueued run starts immediately (`status="running"`).
+- **Durable FIFO queue:** while an active run is `running` (including while parked in `f.sleep(...)` or retry backoff), subsequent enqueues for the same `concurrency_key` are persisted in `flow_runs` with `status="queued"` and no broker task yet. They are immediately visible to `runner.inspect(run_id)` and `Operations.list_runs(concurrency_key=..., status="queued")`.
+- **Coalescing:** when `coalesce(queued_input, incoming_input)` is supplied (a pure synchronous function), an incoming enqueue merges into the trailing `queued` coalescing run for the same `concurrency_key`, job version, and queue, increments `coalesced_count`, and returns that queued run's ID. Active runs are never mutated, so at most one active run and one queued follower exist per coalesced key. When `run_id=` is also passed, it is only assigned if a new run is created; coalesced calls return the existing queued run's ID.
+- **Automatic promotion & crash recovery:** when the active run reaches any terminal state (`succeeded`, `failed`, or `cancelled`), Spater atomically promotes the oldest `queued` run on that `concurrency_key` to `running` in the same database transaction and publishes its broker task. If a producer or worker crashes between database commit and broker publish, `FlowQueue`'s worker reconciliation loop republishes the pending delivery automatically.
+- **Cancellation:** `queue.cancel(run_id)` on a `queued` run cancels it in place without disturbing the active run; cancelling the active run promotes and dispatches the next `queued` run for that key.
+
 ### Middleware, error hooks, and custom `StepExecutor`
 
 Both `Runner` and `FlowQueue` accept `executor=`, `middleware=`, and `on_error=`, and provide `@runner.middleware` / `@runner.on_error` (also on `queue`):

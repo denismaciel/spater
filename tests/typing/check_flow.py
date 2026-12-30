@@ -133,8 +133,21 @@ async def check_execution(runner: Runner, queue: FlowQueue, app: Asynq) -> None:
 
     await runner.run(NIGHTLY, "wrong")  # type: ignore[misc]
     await queue.enqueue(NIGHTLY, Day("2026-11-24"), run_id="day-1", on_duplicate="use_existing")
+    await queue.enqueue(
+        NIGHTLY,
+        Day("2026-11-24"),
+        concurrency_key="day:1",
+        coalesce=lambda queued, incoming: Day(incoming.date or queued.date),
+    )
+    await queue.enqueue(
+        NIGHTLY,
+        Day("2026-11-24"),
+        concurrency_key="day:1",
+        coalesce=lambda queued, incoming: 123,  # type: ignore[arg-type, return-value]
+    )
     await queue.enqueue(NIGHTLY, "wrong")  # type: ignore[misc]
     await queue.enqueue(PING)
+    await queue.enqueue(PING, concurrency_key="ping:1", coalesce=lambda _a, _b: None)
 
     executor: StepExecutor = LocalExecutor()
     custom_runner = Runner("memory://typing", executor=executor, pool_size=4)

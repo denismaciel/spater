@@ -265,3 +265,42 @@ async def test_queued_launch_resumes_in_restarted_operations_worker(ops_url):
         assert result["run"]["id"] == run_id and result["result"] == "value retained"
         assert [a["node_id"] for a in result["attempts"]] == ["describe", "sleep"]
         assert (await replacement.list_runs())["total"] == 1
+
+
+async def test_ops_lists_inspects_cancels_and_reruns_keyed_queued_runs(ops_url):
+    def merge_requests(existing: Request, incoming: Request) -> Request:
+        return Request(values=[*existing.values, *incoming.values], mode=incoming.mode)
+
+    ops = Operations(ops_url, ALL, with_worker=False)
+    try:
+        r1 = await ops.queue.enqueue(
+            PARENT, Request([1]), queue="spater-ops", concurrency_key="ws:ops", coalesce=merge_requests
+        )
+        r2 = await ops.queue.enqueue(
+            PARENT, Request([2]), queue="spater-ops", concurrency_key="ws:ops", coalesce=merge_requests
+        )
+        r3 = await ops.queue.enqueue(
+            PARENT, Request([3]), queue="spater-ops", concurrency_key="ws:ops", coalesce=merge_requests
+        )
+        assert r2 == r3
+
+        queued_page = await ops.list_runs(concurrency_key="ws:ops", status="queued")
+        assert queued_page["total"] == 1
+        assert queued_page["items"][0]["id"] == r2
+        assert queued_page["items"][0]["concurrency_key"] == "ws:ops"
+        assert queued_page["items"][0]["coalesced_count"] == 1
+
+        detail = await ops.run(r2)
+        assert detail["run"]["status"] == "queued"
+        assert detail["input"]["values"] == [2, 3]
+
+        cancelled = await ops.cancel(r2)
+        assert cancelled["run"]["status"] == "cancelled"
+
+        rerun_resp = await ops.rerun(r1)
+        rerun_detail = await ops.run(rerun_resp["run_id"])
+        assert rerun_detail["run"]["status"] == "queued"
+        assert rerun_detail["run"]["concurrency_key"] == "ws:ops"
+        assert rerun_detail["run"]["rerun_of"] == r1
+    finally:
+        await ops.aclose()

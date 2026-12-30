@@ -163,6 +163,8 @@ class Runner:
         *,
         rerun_of: str | None = None,
         broker_queue: str | None = None,
+        concurrency_key: str | None = None,
+        delivery_options: dict[str, Any] | None = None,
         parent: str | None = None,
         node: str | None = None,
         index: int | None = None,
@@ -183,6 +185,10 @@ class Runner:
         }
         if broker_queue is not None:
             run.update(broker_queue=broker_queue, delivery={"expected": identity})
+        if concurrency_key is not None:
+            run["concurrency_key"] = concurrency_key
+        if delivery_options is not None:
+            run["delivery_options"] = delivery_options
         return run
 
     async def _create(
@@ -271,6 +277,8 @@ class Runner:
                     return Failed(run_id, existing["node_id"], existing["error"])
                 if existing["status"] in ("cancelling", "cancelled"):
                     raise asyncio.CancelledError
+                if existing["status"] == "queued":
+                    raise RunExistsError(f"run {run_id!r} is already queued")
                 raise RunExistsError(f"run {run_id!r} is already running")
         return await self._direct(job, data, run_id=run_id, fail_if_exists=run_id is not None)
 
@@ -330,6 +338,8 @@ class Runner:
             raise ValueError("job definition changed; start a manual rerun")
         self.validate(job, decode(row["input"], normalize(job.input)))
         if delivery_id is None:
+            if row["status"] == "queued":
+                raise ValueError("cannot deliver a queued run before it is promoted")
             generation = await self.store.claim(run_id)
         else:
             claim = await self.store.claim_delivery(run_id, delivery_id)

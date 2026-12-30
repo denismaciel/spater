@@ -35,7 +35,7 @@ DEFAULT_JOBS = "flows.jobs:ALL"
 QUEUE = "spater-ops"
 _SAVED_INPUT = object()
 _ABSENT_FIELD = object()
-_STATUSES = {"running", "cancelling", "cancelled", "failed", "succeeded"}
+_STATUSES = {"queued", "running", "cancelling", "cancelled", "failed", "succeeded"}
 _ATTEMPT_FIELDS = ("node_id", "attempt", "status", "started_at", "finished_at", "due", "deadline", "error", "arm")
 
 
@@ -145,6 +145,8 @@ def _summary(row: Record) -> Record:
             "rerun_of",
             "node_id",
             "error",
+            "concurrency_key",
+            "coalesced_count",
         )
         if k in row
     }
@@ -448,13 +450,22 @@ class Operations:
         rerun_of: str | None = None,
         status: str | None = None,
         workflow: str | None = None,
+        concurrency_key: str | None = None,
         since: float | None = None,
         until: float | None = None,
         offset: int = 0,
         limit: int = 50,
     ) -> Record:
         return await self._page(
-            offset, limit, status, q=q, rerun_of=rerun_of, workflow=workflow, since=since, until=until
+            offset,
+            limit,
+            status,
+            q=q,
+            rerun_of=rerun_of,
+            workflow=workflow,
+            concurrency_key=concurrency_key,
+            since=since,
+            until=until,
         )
 
     async def children(
@@ -546,9 +557,9 @@ class Operations:
         except (TypeError, ValueError, OverflowError) as exc:
             raise ApiError(422, f"Invalid input for {job.name}: {exc}") from exc
 
-    async def launch(self, name: str, input: Any) -> Record:
+    async def launch(self, name: str, input: Any, *, concurrency_key: str | None = None) -> Record:
         job = self._job(name)
-        return await self._enqueue(job, self._validate_input(job, input))
+        return await self._enqueue(job, self._validate_input(job, input), concurrency_key=concurrency_key)
 
     async def rerun(self, id: str, input: Any = _SAVED_INPUT) -> Record:
         try:
@@ -559,13 +570,16 @@ class Operations:
                 raise ApiError(404, f"Run {id!r} was not found") from None
             raise ApiError(409, "Wait for the initial delivery to be admitted before rerunning") from None
         job = self._job(row["job"])
+        concurrency_key = row.get("concurrency_key")
         if input is not _SAVED_INPUT:
-            return await self._enqueue(job, self._validate_input(job, input), rerun_of=id)
+            return await self._enqueue(
+                job, self._validate_input(job, input), rerun_of=id, concurrency_key=concurrency_key
+            )
         try:
             value = decode(row["input"], normalize(job.input))
         except ValueError as exc:
             raise ApiError(422, f"Stored input is incompatible with the registered definition: {exc}") from exc
-        return await self._enqueue(job, value, rerun_of=id)
+        return await self._enqueue(job, value, rerun_of=id, concurrency_key=concurrency_key)
 
     async def cancel(self, id: str) -> Record:
         try:
@@ -582,9 +596,23 @@ class Operations:
         updated = await self.store.get(id)
         return {"run": _summary(updated)}
 
-    async def _enqueue(self, job: Job[Any, Any], value: Any, rerun_of: str | None = None) -> Record:
+    async def _enqueue(
+        self,
+        job: Job[Any, Any],
+        value: Any,
+        rerun_of: str | None = None,
+        concurrency_key: str | None = None,
+    ) -> Record:
+        if concurrency_key is not None and (not isinstance(concurrency_key, str) or not concurrency_key.strip()):
+            raise ApiError(400, "concurrency_key must be a non-empty string")
         try:
-            run_id = await self.queue._enqueue(job, input=value, queue=self._queue_for(job.name), rerun_of=rerun_of)
+            run_id = await self.queue._enqueue(
+                job,
+                input=value,
+                queue=self._queue_for(job.name),
+                rerun_of=rerun_of,
+                concurrency_key=concurrency_key,
+            )
         except FlowError as exc:
             raise ApiError(409, str(exc)) from exc
         except RunValueError as exc:

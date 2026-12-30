@@ -208,6 +208,9 @@ export interface components {
             total: number;
         };
         RunSummary: {
+            /** Format: int64 */
+            coalesced_count?: number | null;
+            concurrency_key?: string | null;
             error?: string | null;
             /** Format: double */
             finished_at?: number | null;
@@ -232,7 +235,7 @@ export interface components {
         };
         SavedInput: Record<string, never>;
         /** @enum {string} */
-        Status: "running" | "cancelling" | "cancelled" | "failed" | "succeeded";
+        Status: "queued" | "running" | "cancelling" | "cancelled" | "failed" | "succeeded";
         StepChange: {
             after?: null | components["schemas"]["Attempt"];
             before?: null | components["schemas"]["Attempt"];
@@ -275,6 +278,7 @@ export interface operations {
                 q?: string;
                 status?: components["schemas"]["Status"];
                 workflow?: string;
+                concurrency_key?: string;
                 /** @description Earliest start time, in Unix seconds. */
                 since?: number;
                 /** @description Latest start time, in Unix seconds. */

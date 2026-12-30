@@ -34,16 +34,42 @@ class SQLiteTransaction:
         ids: tuple[str, str, str],
         parent: tuple[str | None, str | None, int | None, int | None],
         state: tuple[int, str, str],
-        history: tuple[str, float, str],
+        history: tuple[str, float, str, str | None],
     ) -> bool:
         return bool(
             self.conn.execute(
                 """INSERT INTO flow_runs
-               (id,root_id,definition,parent_id,parent_node,parent_attempt,item_index,generation,status,record,workflow_key,started_at,rerun_source)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+               (id,root_id,definition,parent_id,parent_node,parent_attempt,item_index,generation,status,record,workflow_key,started_at,rerun_source,concurrency_key)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                 (*ids, *parent, *state, *history),
             ).rowcount
         )
+
+    async def concurrency_key(self, id: str) -> str | None:
+        row = self.conn.execute("SELECT concurrency_key FROM flow_runs WHERE id=? AND id=root_id", (id,)).fetchone()
+        return row[0] if row else None
+
+    async def lock_key(self, key: str) -> None:
+        return None
+
+    async def active_for_key(self, key: str) -> str | None:
+        row = self.conn.execute(
+            """SELECT record FROM flow_runs
+               WHERE id=root_id AND concurrency_key=? AND status IN ('running','cancelling')
+               LIMIT 1""",
+            (key,),
+        ).fetchone()
+        return row[0] if row else None
+
+    async def queued_for_key(self, key: str, newest: bool) -> str | None:
+        order = "started_at DESC, id DESC" if newest else "started_at ASC, id ASC"
+        row = self.conn.execute(
+            f"""SELECT record FROM flow_runs
+                WHERE id=root_id AND concurrency_key=? AND status='queued'
+                ORDER BY {order} LIMIT 1""",
+            (key,),
+        ).fetchone()
+        return row[0] if row else None
 
     async def lock_root(self, id: str, share: bool, record: bool) -> tuple[int, str] | None:
         row = self.conn.execute(
@@ -129,12 +155,12 @@ class SQLiteTransaction:
     async def page(
         self,
         bounds: tuple[int, int],
-        filters: tuple[str | None, str | None, str | None, str | None, str | None],
+        filters: tuple[str | None, str | None, str | None, str | None, str | None, str | None],
         search: tuple[str | None, str | None],
         dates: tuple[float | None, float | None],
     ) -> tuple[list[str], int]:
         offset, limit = bounds
-        parent, status, rerun, node, workflow = filters
+        parent, status, rerun, node, workflow, concurrency_key = filters
         exact, pattern = search
         since, until = dates
         where: list[str] = []
@@ -154,6 +180,7 @@ class SQLiteTransaction:
             ("workflow_key = ?", workflow),
             ("started_at >= ?", since),
             ("started_at <= ?", until),
+            ("concurrency_key = ?", concurrency_key),
         ):
             if value is not None:
                 where.append(condition)

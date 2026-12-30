@@ -423,3 +423,178 @@ async def test_settled_failure_is_fenced_and_recovered_inside_child(url: str) ->
         assert (await replacement.get(run_id))["status"] == "running"
     await replacement.aclose()
     await store.aclose()
+
+
+def keyed_run(
+    identity: str,
+    key: str,
+    *,
+    index: int = 0,
+    started_at: float = 1.0,
+    queue: str = "default",
+    job: str = "example",
+) -> dict[str, Any]:
+    return {
+        "id": identity,
+        "root_id": identity,
+        "parent_id": None,
+        "parent_node": None,
+        "parent_attempt": None,
+        "item_index": None,
+        "definition": DIGEST,
+        "job": job,
+        "input": {"value": [index]},
+        "status": "running",
+        "started_at": started_at,
+        "broker_queue": queue,
+        "concurrency_key": key,
+        "delivery_options": {"timeout": 300, "max_retry": 2},
+    }
+
+
+async def test_enqueue_keyed_fifo_coalesce_and_promotion(url: str) -> None:
+    store = open_store(url)
+    try:
+        r1, pub1 = await store.enqueue_keyed(keyed_run("r1", "ws:1", index=1, started_at=10.0), DEFINITION)
+        assert r1["status"] == "running" and pub1 is True
+        assert r1["delivery"] == {"expected": "r1", "pending_publish": True, "timeout": 300, "max_retry": 2}
+        assert "delivery_options" not in r1
+
+        # Non-coalescing queued run stays isolated and keeps strictly monotonic FIFO timestamps.
+        r2, pub2 = await store.enqueue_keyed(keyed_run("r2", "ws:1", index=2, started_at=10.0), DEFINITION)
+        assert r2["status"] == "queued" and pub2 is False
+        assert r2["started_at"] > r1["started_at"]
+
+        def merge(existing: dict[str, Any]) -> dict[str, Any]:
+            return {"value": [*existing["value"], 99]}
+
+        # A coalescing enqueue does not mutate a prior non-coalescing queued run.
+        r3, pub3 = await store.enqueue_keyed(
+            keyed_run("r3", "ws:1", index=3, started_at=10.0), DEFINITION, coalesce=merge
+        )
+        assert r3["id"] == "r3" and r3["status"] == "queued" and pub3 is False
+        assert r3["started_at"] > r2["started_at"]
+
+        # Subsequent coalescing enqueue merges into r3 and bumps coalesced_count.
+        r4, pub4 = await store.enqueue_keyed(
+            keyed_run("r4", "ws:1", index=4, started_at=10.0), DEFINITION, coalesce=merge
+        )
+        assert r4["id"] == "r3" and r4["status"] == "queued" and pub4 is False
+        assert r4["input"] == {"value": [3, 99]} and r4["coalesced_count"] == 1
+
+        # Failing coalesce rolls back cleanly without modifying r3.
+        def boom(_: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("bad merge")
+
+        with pytest.raises(RuntimeError, match="bad merge"):
+            await store.enqueue_keyed(keyed_run("r5", "ws:1", index=5), DEFINITION, coalesce=boom)
+        assert (await store.get("r3"))["coalesced_count"] == 1
+
+        # Queued runs cannot be claimed directly.
+        with pytest.raises(ValueError, match="queued"):
+            await store.claim("r2")
+        assert await store.claim_delivery("r2", "r2") == ObsoleteDelivery()
+
+        # Claiming r1 clears pending_publish; completing r1 atomically promotes r2 (oldest queued).
+        gen = await store.claim_delivery("r1", "r1")
+        assert isinstance(gen, int)
+        assert (await store.get("r1"))["delivery"] == {"expected": "r1"}
+        await store.update("r1", {"status": "succeeded", "finished_at": 12.0}, ("r1", gen))
+
+        promoted_r2 = await store.get("r2")
+        assert promoted_r2["status"] == "running"
+        assert promoted_r2["delivery"] == {
+            "expected": "r2",
+            "pending_publish": True,
+            "timeout": 300,
+            "max_retry": 2,
+        }
+        assert (await store.get("r3"))["status"] == "queued"
+
+        # Cancelling r2 promotes r3; r3 retains coalesced_count and merged input.
+        await store.cancel("r2")
+        promoted_r3 = await store.get("r3")
+        assert promoted_r3["status"] == "running"
+        assert promoted_r3["input"] == {"value": [3, 99]}
+        assert promoted_r3["coalesced_count"] == 1
+        assert "coalesce" not in promoted_r3
+
+        # Duplicate run_id handling.
+        with pytest.raises(RunExistsError):
+            await store.enqueue_keyed(keyed_run("r3", "ws:1"), DEFINITION, on_duplicate="fail")
+        existing, needs_pub = await store.enqueue_keyed(
+            keyed_run("r3", "ws:1"), DEFINITION, on_duplicate="use_existing"
+        )
+        assert existing["id"] == "r3" and needs_pub is True
+
+        # run_page filters by concurrency_key and status.
+        rows, total = await store.run_page(offset=0, limit=10, concurrency_key="ws:1")
+        assert total == 3 and {row["id"] for row in rows} == {"r1", "r2", "r3"}
+        rows, total = await store.run_page(offset=0, limit=10, concurrency_key="ws:1", status="running")
+        assert total == 1 and rows[0]["id"] == "r3"
+    finally:
+        await store.aclose()
+
+
+async def test_postgres_keyed_concurrency_races_and_upgrade(pg_url: str) -> None:
+    import psycopg
+
+    # Simulate a pre-v0.10 flow_runs table without concurrency_key and verify concurrent auto-upgrade.
+    bootstrap = open_store(pg_url)
+    await bootstrap.create(run("legacy"), DEFINITION)
+    await bootstrap.aclose()
+
+    with psycopg.connect(pg_url) as conn:
+        conn.execute("ALTER TABLE flow_runs DROP COLUMN concurrency_key CASCADE")
+
+    stores = [open_store(pg_url) for _ in range(4)]
+    try:
+
+        def make_merge(item: int) -> Any:
+            return lambda existing: {"value": sorted([*existing["value"], item])}
+
+        results = await asyncio.gather(
+            *(
+                stores[i % len(stores)].enqueue_keyed(
+                    keyed_run(f"race-{i}", "ws:race", index=i, started_at=50.0),
+                    DEFINITION,
+                    coalesce=make_merge(i),
+                )
+                for i in range(10)
+            )
+        )
+        started = [row for row, pub in results if pub]
+        queued_ids = {row["id"] for row, pub in results if not pub}
+        assert len(started) == 1
+        assert len(queued_ids) == 1
+        active_id = started[0]["id"]
+        queued_id = next(iter(queued_ids))
+        queued = await stores[0].get(queued_id)
+        assert queued["status"] == "queued" and queued["coalesced_count"] == 8
+        assert sorted([*started[0]["input"]["value"], *queued["input"]["value"]]) == list(range(10))
+
+        # Race cancelling the active run against another coalescing enqueue and a queued cancel.
+        outcomes = await asyncio.gather(
+            stores[0].cancel(active_id),
+            stores[1].enqueue_keyed(
+                keyed_run("late-10", "ws:race", index=10, started_at=51.0),
+                DEFINITION,
+                coalesce=make_merge(10),
+            ),
+            stores[2].enqueue_keyed(
+                keyed_run("late-11", "ws:race", index=11, started_at=52.0),
+                DEFINITION,
+                coalesce=make_merge(11),
+            ),
+        )
+        assert outcomes[0]["status"] == "cancelled"
+        active = await stores[0].active_for_key("ws:race")
+        assert active is not None and active["id"] == queued_id
+        # Both late items must either be merged into active (if before cancel) or queued behind it.
+        queued_after, _ = await stores[0].run_page(offset=0, limit=10, concurrency_key="ws:race", status="queued")
+        observed_items = list(active["input"]["value"])
+        for row in queued_after:
+            observed_items.extend(row["input"]["value"])
+        assert sorted(observed_items) == sorted([*queued["input"]["value"], 10, 11])
+    finally:
+        await asyncio.gather(*(s.aclose() for s in stores))
