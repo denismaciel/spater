@@ -27,7 +27,7 @@ from spater.inspector import Inspector
 
 from ._executor import StepErrorHandler, StepExecutor, StepMiddleware
 from ._nodes import DuplicatePolicy, Job, RunExistsError
-from ._run_store import ClaimLost, DeliveryWatch, ObsoleteDelivery, Record, RunStore, now
+from ._run_store import ClaimLost, DeliveryWatch, Record, RunStore, now
 from ._run_values import decode
 from ._runner import Parked, Runner
 from ._types import normalize
@@ -338,7 +338,9 @@ class FlowQueue:
             broker_queue = row.get("broker_queue") or queue
             expected = row.get("delivery", {}).get("expected")
             concurrency_key = row.get("concurrency_key")
-            await self.runner.cancel(run_id)
+            cancelled = await self.runner.cancel(run_id)
+            if expected is None and "delivery" in cancelled:
+                expected = run_id
         if expected:
             try:
                 await asyncio.to_thread(self._app.inspector.cancel_processing, expected)
@@ -390,7 +392,7 @@ class FlowQueue:
             except TaskIDConflictError:
                 pass
             return
-        if not isinstance(result, ObsoleteDelivery) and delivery.concurrency_key is not None:
+        if delivery.concurrency_key is not None:
             await self._publish_pending(delivery.concurrency_key)
 
     async def aclose(self) -> None:

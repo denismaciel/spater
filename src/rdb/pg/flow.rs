@@ -41,10 +41,15 @@ impl FlowStore {
         // Read the catalog in the current statement snapshot after waiting
         // for the advisory lock. A lookup by the index name alone can reuse
         // a negative catalog cache entry from before another writer's DDL.
-        const READY: &str = "SELECT count(*) = 2 FROM pg_index i
+        const READY: &str = "SELECT count(*) = 4 FROM pg_index i
             JOIN pg_class c ON c.oid = i.indexrelid
             WHERE i.indrelid = to_regclass('flow_runs')
-            AND c.relname IN ('flow_runs_lineage_unindexed', 'flow_runs_concurrency_key_started')
+            AND c.relname IN (
+                'flow_runs_lineage_unindexed',
+                'flow_runs_active_key',
+                'flow_runs_queued_key',
+                'flow_runs_concurrency_key_started'
+            )
             AND i.indisvalid";
         if conn.query_one(READY, &[]).await?.get::<_, bool>(0) {
             return Ok(());

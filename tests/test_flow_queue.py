@@ -909,3 +909,31 @@ async def test_keyed_enqueue_validation_errors(memory_url):
             await queue.enqueue(BATCH_JOB, Batch(["a"]), concurrency_key="k", coalesce=cast(Any, async_merge))
     finally:
         await queue.aclose()
+
+
+async def test_keyed_obsolete_redelivery_publishes_promoted_successor_immediately(memory_url, run_app):
+    batch_runs.clear()
+    app = Asynq(memory_url, retry_delay=lambda *_: 0)
+    queue = FlowQueue(app, [BATCH_JOB])
+    publishes = 0
+
+    @app.before_enqueue
+    def drop_first_promotion_publish(name: str, headers: dict[str, str]) -> None:
+        nonlocal publishes
+        publishes += 1
+        # Publish 1 is r1; publish 2 is r2's promotion right after r1 commits succeeded.
+        if publishes == 2:
+            raise ConnectionError("lost promotion publish")
+
+    try:
+        r1 = await queue.enqueue(BATCH_JOB, Batch(["one"]), concurrency_key="retry-promote")
+        r2 = await queue.enqueue(BATCH_JOB, Batch(["two"]), concurrency_key="retry-promote")
+        # Long health_check_interval proves r2 is published by r1's redelivery, not _reconcile.
+        async with run_app(app, health_check_interval=60.0):
+            row1 = await wait_terminal(queue.runner.store, r1)
+            row2 = await wait_terminal(queue.runner.store, r2)
+            assert row1["status"] == "succeeded" and row1["result"]["value"] == ["one"]
+            assert row2["status"] == "succeeded" and row2["result"]["value"] == ["two"]
+        assert publishes == 3
+    finally:
+        await queue.aclose()

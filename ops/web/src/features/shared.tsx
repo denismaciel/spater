@@ -271,6 +271,13 @@ export function RunTable({
                         · Rerun of <RunLink id={row.rerun_of} />
                       </small>
                     )}
+                    {row.concurrency_key && (
+                      <small className="row-note">
+                        {' '}
+                        · Key <code className="mono">{row.concurrency_key}</code>
+                        {row.coalesced_count ? ` (+${row.coalesced_count} coalesced)` : ''}
+                      </small>
+                    )}
                   </div>
                 </td>
                 <td>
