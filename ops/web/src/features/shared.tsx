@@ -20,8 +20,9 @@ export type RunStatus = Run['status']
 export type Graph = components['schemas']['Graph']
 export type Attempt = components['schemas']['Attempt']
 export const PAGE_SIZE = 20
-export const statuses: RunStatus[] = ['running', 'succeeded', 'failed', 'cancelling', 'cancelled']
-export const active = (status: string) => status === 'running' || status === 'cancelling'
+export const statuses: RunStatus[] = ['queued', 'running', 'succeeded', 'failed', 'cancelling', 'cancelled']
+export const active = (status: string) =>
+  status === 'queued' || status === 'running' || status === 'cancelling'
 export const label = (value: string) => value.charAt(0).toUpperCase() + value.slice(1)
 export const countLabel = (n: number, one: string, many = one + 's') =>
   `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
@@ -117,6 +118,7 @@ export function StatusIcon({ value }: { value: string }) {
     (
       {
         succeeded: Check,
+        queued: Clock3,
         running: LoaderCircle,
         failed: CircleAlert,
         cancelled: CircleX,

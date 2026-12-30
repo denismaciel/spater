@@ -649,3 +649,263 @@ async def test_cancel_active_run_does_not_fail_precondition(memory_url, run_app)
         assert row["status"] == "cancelled"
     finally:
         await queue.aclose()
+
+
+@dataclass
+class Batch:
+    items: list[str]
+    hold: str = ""
+    fail: bool = False
+
+
+batch_events: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
+batch_runs: list[tuple[str, list[str]]] = []
+active_per_key: dict[str, int] = {}
+max_active_per_key: dict[str, int] = {}
+
+
+async def process_batch(batch: Batch, run: Run) -> list[str]:
+    lane = batch.hold or "default"
+    active_per_key[lane] = active_per_key.get(lane, 0) + 1
+    max_active_per_key[lane] = max(max_active_per_key.get(lane, 0), active_per_key[lane])
+    try:
+        batch_runs.append((run.id, list(batch.items)))
+        if batch.hold and batch.hold in batch_events:
+            entered, release = batch_events[batch.hold]
+            entered.set()
+            await release.wait()
+        if batch.fail:
+            raise RuntimeError("boom")
+        return list(batch.items)
+    finally:
+        active_per_key[lane] -= 1
+
+
+@Job.define("keyed_batch", provides=[PerStep(run_info)])
+def BATCH_JOB(f: Builder, batch: Ref[Batch]) -> Ref[list[str]]:
+    return f.step(process_batch, batch)
+
+
+def merge_batches(queued: Batch, incoming: Batch) -> Batch:
+    return Batch(
+        items=list(dict.fromkeys([*queued.items, *incoming.items])),
+        hold=incoming.hold or queued.hold,
+        fail=queued.fail or incoming.fail,
+    )
+
+
+async def test_keyed_fifo_serializes_per_key_and_runs_other_keys_in_parallel(flow_url, run_app):
+    batch_runs.clear()
+    active_per_key.clear()
+    max_active_per_key.clear()
+    hold_key = "fifo-key-a"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[hold_key] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [BATCH_JOB])
+    try:
+        r1 = await queue.enqueue(BATCH_JOB, Batch(["a1"], hold=hold_key), concurrency_key=hold_key)
+        r2 = await queue.enqueue(BATCH_JOB, Batch(["a2"]), concurrency_key=hold_key)
+        r3 = await queue.enqueue(BATCH_JOB, Batch(["a3"]), concurrency_key=hold_key)
+        other = await queue.enqueue(BATCH_JOB, Batch(["b1"]), concurrency_key="fifo-key-b")
+
+        assert (await queue.runner.inspect(r1))["status"] == "running"
+        assert (await queue.runner.inspect(r2))["status"] == "queued"
+        assert (await queue.runner.inspect(r3))["status"] == "queued"
+        assert (await queue.runner.inspect(other))["status"] == "running"
+
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Independent concurrency key finishes immediately while key-a is blocked.
+            other_row = await wait_terminal(queue.runner.store, other)
+            assert other_row["status"] == "succeeded"
+            assert (await queue.runner.inspect(r2))["status"] == "queued"
+            assert (await queue.runner.inspect(r3))["status"] == "queued"
+            release.set()
+            for rid in (r1, r2, r3):
+                row = await wait_terminal(queue.runner.store, rid)
+                assert row["status"] == "succeeded"
+
+        key_a_order = [items for rid, items in batch_runs if rid in {r1, r2, r3}]
+        assert key_a_order == [["a1"], ["a2"], ["a3"]]
+        assert max_active_per_key.get(hold_key, 0) == 1
+    finally:
+        batch_events.pop(hold_key, None)
+        await queue.aclose()
+
+
+async def test_keyed_coalesce_merges_queued_follower_and_runs_leading_edge(flow_url, run_app):
+    batch_runs.clear()
+    hold_key = "coalesce-key"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[hold_key] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [BATCH_JOB])
+    try:
+        r1 = await queue.enqueue(
+            BATCH_JOB, Batch(["a"], hold=hold_key), concurrency_key=hold_key, coalesce=merge_batches
+        )
+        r2 = await queue.enqueue(BATCH_JOB, Batch(["b"]), concurrency_key=hold_key, coalesce=merge_batches)
+        r3 = await queue.enqueue(BATCH_JOB, Batch(["c"]), concurrency_key=hold_key, coalesce=merge_batches)
+        r4 = await queue.enqueue(BATCH_JOB, Batch(["b", "d"]), concurrency_key=hold_key, coalesce=merge_batches)
+
+        assert r2 != r1 and r2 == r3 == r4
+        queued = await queue.runner.inspect(r2)
+        assert queued["status"] == "queued"
+        assert queued["coalesced_count"] == 2
+        assert queued["input"]["value"]["items"] == ["b", "c", "d"]
+
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Another enqueue while r1 is actively running still coalesces into r2.
+            r5 = await queue.enqueue(BATCH_JOB, Batch(["e"]), concurrency_key=hold_key, coalesce=merge_batches)
+            assert r5 == r2
+            release.set()
+            row1 = await wait_terminal(queue.runner.store, r1)
+            row2 = await wait_terminal(queue.runner.store, r2)
+            assert row1["status"] == "succeeded" and row2["status"] == "succeeded"
+            assert row2["result"]["value"] == ["b", "c", "d", "e"]
+
+            # Once idle again, a new enqueue starts immediately on the leading edge.
+            r6 = await queue.enqueue(BATCH_JOB, Batch(["f"]), concurrency_key=hold_key, coalesce=merge_batches)
+            assert r6 not in {r1, r2}
+            row6 = await wait_terminal(queue.runner.store, r6)
+            assert row6["status"] == "succeeded" and row6["result"]["value"] == ["f"]
+
+        observed = [items for rid, items in batch_runs if rid in {r1, r2, r6}]
+        assert observed == [["a"], ["b", "c", "d", "e"], ["f"]]
+    finally:
+        batch_events.pop(hold_key, None)
+        await queue.aclose()
+
+
+async def test_keyed_parked_run_holds_key_until_completion(memory_url, run_app):
+    app = Asynq(memory_url)
+    queue = FlowQueue(app, [TIMER])
+    try:
+        r1 = await queue.enqueue(TIMER, Request(3600), concurrency_key="timer-lane")
+        r2 = await queue.enqueue(TIMER, Request(10), concurrency_key="timer-lane")
+        async with run_app(app, concurrency=2):
+            await wait_for(lambda: app.inspector.list_scheduled_tasks("default"))
+            assert (await queue.runner.inspect(r1))["status"] == "running"
+            assert (await queue.runner.inspect(r2))["status"] == "queued"
+
+            advance_time(app, 3601)
+            row1 = await wait_terminal(queue.runner.store, r1)
+            assert row1["status"] == "succeeded"
+            await wait_for(lambda: app.inspector.list_scheduled_tasks("default"))
+            assert (await queue.runner.inspect(r2))["status"] == "running"
+
+            advance_time(app, 11)
+            row2 = await wait_terminal(queue.runner.store, r2)
+            assert row2["status"] == "succeeded"
+    finally:
+        await queue.aclose()
+
+
+async def test_keyed_failure_and_cancel_promote_next_run(flow_url, run_app):
+    batch_runs.clear()
+    hold_key = "cancel-fail-key"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[hold_key] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [BATCH_JOB])
+    try:
+        r1 = await queue.enqueue(BATCH_JOB, Batch(["first"], hold=hold_key), concurrency_key=hold_key)
+        r2 = await queue.enqueue(BATCH_JOB, Batch(["dropped"]), concurrency_key=hold_key)
+        r3 = await queue.enqueue(BATCH_JOB, Batch(["fails"], fail=True), concurrency_key=hold_key)
+        r4 = await queue.enqueue(BATCH_JOB, Batch(["after-failure"]), concurrency_key=hold_key)
+
+        async with run_app(app, concurrency=2):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Cancel queued r2 without disturbing active r1.
+            await queue.cancel(r2)
+            assert (await queue.runner.inspect(r2))["status"] == "cancelled"
+            assert (await queue.runner.inspect(r1))["status"] == "running"
+
+            # Cancel active r1 -> promotes r3 (which fails) -> promotes r4 (which succeeds).
+            await queue.cancel(r1)
+            release.set()
+            assert (await wait_terminal(queue.runner.store, r1))["status"] == "cancelled"
+            assert (await wait_terminal(queue.runner.store, r3))["status"] == "failed"
+            row4 = await wait_terminal(queue.runner.store, r4)
+            assert row4["status"] == "succeeded" and row4["result"]["value"] == ["after-failure"]
+
+        assert all(rid != r2 for rid, _ in batch_runs)
+    finally:
+        batch_events.pop(hold_key, None)
+        await queue.aclose()
+
+
+async def test_keyed_pending_publish_recovers_after_crash_before_broker_enqueue(flow_url, run_app):
+    batch_runs.clear()
+    producer_app = Asynq(flow_url)
+    producer = FlowQueue(producer_app, [BATCH_JOB], delivery_timeout=77, delivery_max_retry=1)
+
+    @producer_app.before_enqueue
+    def crash_before_publish(name: str, headers: dict[str, str]) -> None:
+        raise ConnectionError("broker unavailable after db commit")
+
+    worker_app = Asynq(flow_url)
+    worker_queue = FlowQueue(worker_app, [BATCH_JOB])
+    try:
+        with pytest.raises(ConnectionError, match="broker unavailable"):
+            await producer.enqueue(BATCH_JOB, Batch(["recovered"]), concurrency_key="recover-key")
+
+        # Producer committed the active row with pending_publish=True; inspect must NOT falsely fail it.
+        active = await producer.runner.store.active_for_key("recover-key")
+        assert active is not None
+        r1 = active["id"]
+        assert (await producer.runner.inspect(r1))["status"] == "running"
+
+        # A second enqueue queues behind the unpublished active run.
+        r2 = await producer.enqueue(BATCH_JOB, Batch(["second"]), concurrency_key="recover-key")
+        assert (await producer.runner.inspect(r2))["status"] == "queued"
+
+        # Worker reconciliation republishes r1 and drains both r1 and r2 in order.
+        async with run_app(worker_app, health_check_interval=0.05):
+            row1 = await wait_terminal(worker_queue.runner.store, r1)
+            row2 = await wait_terminal(worker_queue.runner.store, r2)
+            assert row1["status"] == "succeeded" and row1["result"]["value"] == ["recovered"]
+            assert row2["status"] == "succeeded" and row2["result"]["value"] == ["second"]
+    finally:
+        await worker_queue.aclose()
+        await producer.aclose()
+
+
+async def test_keyed_archived_delivery_promotes_queued_follower(memory_url, run_app):
+    producer_app = Asynq(memory_url)
+    producer = FlowQueue(producer_app, [TIMER, BATCH_JOB], delivery_max_retry=0)
+    worker_app = Asynq(memory_url)
+    # Worker registers BATCH_JOB but NOT TIMER, so TIMER archives with HandlerNotFound.
+    worker_queue = FlowQueue(worker_app, [BATCH_JOB])
+    try:
+        r1 = await producer.enqueue(TIMER, Request(10), concurrency_key="mixed-version-key")
+        r2 = await producer.enqueue(BATCH_JOB, Batch(["ok"]), concurrency_key="mixed-version-key")
+
+        async with run_app(worker_app, health_check_interval=0.05):
+            row1 = await wait_terminal(worker_queue.runner.store, r1)
+            row2 = await wait_terminal(worker_queue.runner.store, r2)
+            assert row1["status"] == "failed" and row1["node_id"] == "$delivery"
+            assert row2["status"] == "succeeded" and row2["result"]["value"] == ["ok"]
+    finally:
+        await worker_queue.aclose()
+        await producer.aclose()
+
+
+async def test_keyed_enqueue_validation_errors(memory_url):
+    app = Asynq(memory_url)
+    queue = FlowQueue(app, [BATCH_JOB])
+
+    async def async_merge(a: Batch, b: Batch) -> Batch:
+        return a
+
+    try:
+        with pytest.raises(ValueError, match="concurrency_key"):
+            await queue.enqueue(BATCH_JOB, Batch(["a"]), concurrency_key="   ")
+        with pytest.raises(ValueError, match="coalesce requires concurrency_key"):
+            await queue.enqueue(BATCH_JOB, Batch(["a"]), coalesce=merge_batches)
+        with pytest.raises(TypeError, match="synchronous"):
+            await queue.enqueue(BATCH_JOB, Batch(["a"]), concurrency_key="k", coalesce=cast(Any, async_merge))
+    finally:
+        await queue.aclose()

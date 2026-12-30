@@ -352,6 +352,7 @@ button:hover:not(:disabled),
 .activity-failed i {
   background: var(--orange);
 }
+.activity-queued i,
 .activity-running i,
 .activity-cancelling i {
   background: #c29031;
@@ -391,6 +392,7 @@ button:hover:not(:disabled),
 .legend-failed i {
   background: var(--orange);
 }
+.legend-queued i,
 .legend-running i,
 .legend-cancelling i {
   background: #c29031;
@@ -600,6 +602,7 @@ textarea {
   background: #f9e5d9;
   color: #983d22;
 }
+.status-queued,
 .status-running,
 .status-cancelling,
 .status-sleeping,

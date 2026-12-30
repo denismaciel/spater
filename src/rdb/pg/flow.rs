@@ -26,7 +26,8 @@ impl FlowStore {
             "{tables};
             ALTER TABLE flow_runs ADD COLUMN IF NOT EXISTS workflow_key text,
                 ADD COLUMN IF NOT EXISTS rerun_source text,
-                ADD COLUMN IF NOT EXISTS started_at double precision;
+                ADD COLUMN IF NOT EXISTS started_at double precision,
+                ADD COLUMN IF NOT EXISTS concurrency_key text;
             {indexes}"
         );
         Ok(Self {
@@ -40,11 +41,11 @@ impl FlowStore {
         // Read the catalog in the current statement snapshot after waiting
         // for the advisory lock. A lookup by the index name alone can reuse
         // a negative catalog cache entry from before another writer's DDL.
-        const READY: &str = "SELECT EXISTS (
-            SELECT FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        const READY: &str = "SELECT count(*) = 2 FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
             WHERE i.indrelid = to_regclass('flow_runs')
-            AND c.relname = 'flow_runs_lineage_unindexed' AND i.indisvalid
-        )";
+            AND c.relname IN ('flow_runs_lineage_unindexed', 'flow_runs_concurrency_key_started')
+            AND i.indisvalid";
         if conn.query_one(READY, &[]).await?.get::<_, bool>(0) {
             return Ok(());
         }
@@ -174,19 +175,19 @@ impl FlowTransaction {
         ids: (String, String, String),
         parent: Parent,
         state: (i64, String, String),
-        history: (String, f64, String),
+        history: (String, f64, String, Option<String>),
     ) -> Result<bool> {
         let (id, root, digest) = ids;
         let (parent, node, attempt, item) = parent;
         let (generation, status, record) = state;
-        let (job, started, rerun) = history;
+        let (job, started, rerun, concurrency_key) = history;
         let client = self.client().await?;
         let inserted = execute_cached(
             &*client,
             "INSERT INTO flow_runs
                 (id, root_id, definition, parent_id, parent_node, parent_attempt, item_index,
-                 generation, status, record, workflow_key, started_at, rerun_source)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING",
+                 generation, status, record, workflow_key, started_at, rerun_source, concurrency_key)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING",
             &[
                 &id,
                 &root,
@@ -201,10 +202,62 @@ impl FlowTransaction {
                 &job,
                 &started,
                 &rerun,
+                &concurrency_key,
             ],
         )
         .await?;
         Ok(inserted == 1)
+    }
+
+    pub async fn concurrency_key(&self, id: String) -> Result<Option<String>> {
+        let client = self.client().await?;
+        Ok(query_opt_cached(
+            &*client,
+            "SELECT concurrency_key FROM flow_runs WHERE id = $1 AND id = root_id",
+            &[&id],
+        )
+        .await?
+        .and_then(|r| r.get(0)))
+    }
+
+    pub async fn lock_key(&self, key: String) -> Result<()> {
+        let client = self.client().await?;
+        execute_cached(
+            &*client,
+            "SELECT pg_advisory_xact_lock(hashtext('spater_flow_key'), hashtext($1))",
+            &[&key],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn active_for_key(&self, key: String) -> Result<Option<String>> {
+        let client = self.client().await?;
+        Ok(query_opt_cached(
+            &*client,
+            "SELECT record FROM flow_runs
+             WHERE id = root_id AND concurrency_key = $1 AND status IN ('running', 'cancelling')
+             LIMIT 1",
+            &[&key],
+        )
+        .await?
+        .map(|r| r.get(0)))
+    }
+
+    pub async fn queued_for_key(&self, key: String, newest: bool) -> Result<Option<String>> {
+        let sql = if newest {
+            "SELECT record FROM flow_runs
+             WHERE id = root_id AND concurrency_key = $1 AND status = 'queued'
+             ORDER BY started_at DESC, id DESC LIMIT 1"
+        } else {
+            "SELECT record FROM flow_runs
+             WHERE id = root_id AND concurrency_key = $1 AND status = 'queued'
+             ORDER BY started_at ASC, id ASC LIMIT 1"
+        };
+        let client = self.client().await?;
+        Ok(query_opt_cached(&*client, sql, &[&key])
+            .await?
+            .map(|r| r.get(0)))
     }
 
     pub async fn lock_root(
@@ -402,6 +455,7 @@ pub type Filters = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 pub type Search = (Option<String>, Option<String>);
 pub type Dates = (Option<f64>, Option<f64>);
@@ -415,7 +469,7 @@ impl FlowTransaction {
         dates: Dates,
     ) -> Result<(Vec<String>, i64)> {
         let (offset, limit) = bounds;
-        let (parent, status, rerun, node, workflow) = filters;
+        let (parent, status, rerun, node, workflow, concurrency_key) = filters;
         let (exact, pattern) = search;
         let (since, until) = dates;
         let order = if parent.is_some() {
@@ -431,10 +485,20 @@ impl FlowTransaction {
             AND ($6::text IS NULL OR workflow_key=$6)
             AND ($7::float8 IS NULL OR started_at >= $7)
             AND ($8::float8 IS NULL OR started_at <= $8)
-            AND ($9::text IS NULL OR lower(id) LIKE $9 ESCAPE '!' OR lower(workflow_key) LIKE $9 ESCAPE '!')";
+            AND ($9::text IS NULL OR lower(id) LIKE $9 ESCAPE '!' OR lower(workflow_key) LIKE $9 ESCAPE '!')
+            AND ($10::text IS NULL OR concurrency_key=$10)";
         let client = self.client().await?;
         let mut params: Vec<&(dyn ToSql + Sync)> = vec![
-            &parent, &exact, &status, &rerun, &node, &workflow, &since, &until, &pattern,
+            &parent,
+            &exact,
+            &status,
+            &rerun,
+            &node,
+            &workflow,
+            &since,
+            &until,
+            &pattern,
+            &concurrency_key,
         ];
         let count = client
             .query_one(&format!("SELECT count(*) {clause}"), &params)
@@ -443,7 +507,7 @@ impl FlowTransaction {
         params.push(&offset);
         let rows = client
             .query(
-                &format!("SELECT record {clause} ORDER BY {order} LIMIT $10 OFFSET $11"),
+                &format!("SELECT record {clause} ORDER BY {order} LIMIT $11 OFFSET $12"),
                 &params,
             )
             .await?;

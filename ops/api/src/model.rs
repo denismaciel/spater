@@ -5,6 +5,7 @@ use utoipa::{IntoParams, ToSchema};
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    Queued,
     Running,
     Cancelling,
     Cancelled,
@@ -29,6 +30,8 @@ pub struct RunSummary {
     pub node_id: Option<String>,
     pub error: Option<String>,
     pub wake_at: Option<f64>,
+    pub concurrency_key: Option<String>,
+    pub coalesced_count: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -166,6 +169,8 @@ pub struct RunQuery {
     pub status: Option<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrency_key: Option<String>,
     /// Earliest start time, in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<f64>,

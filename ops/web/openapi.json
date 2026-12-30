@@ -49,6 +49,14 @@
             }
           },
           {
+            "name": "concurrency_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Earliest start time, in Unix seconds.",
@@ -903,6 +911,20 @@
           "started_at"
         ],
         "properties": {
+          "coalesced_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "concurrency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error": {
             "type": [
               "string",
@@ -987,6 +1009,7 @@
       "Status": {
         "type": "string",
         "enum": [
+          "queued",
           "running",
           "cancelling",
           "cancelled",

@@ -53,7 +53,11 @@ transaction_methods! {
     finish(commit: bool);
     definition(digest: String, graph: bool);
     register(digest: String, definition: String, graph: Option<String>);
-    insert_run(ids: (String,String,String), parent: Parent, state: (i64,String,String), history: (String,f64,String));
+    insert_run(ids: (String,String,String), parent: Parent, state: (i64,String,String), history: (String,f64,String,Option<String>));
+    concurrency_key(id: String);
+    lock_key(key: String);
+    active_for_key(key: String);
+    queued_for_key(key: String, newest: bool);
     lock_root(id: String, share: bool, record: bool);
     run(id: String);
     save(id: String, status: String, record: String, fence: bool);

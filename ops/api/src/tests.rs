@@ -53,6 +53,8 @@ for line in sys.stdin:
     op, args = request['op'], request['args']
     if op == 'list_runs' and args == {'q': 'hello world', 'status': 'running', 'offset': 4}:
         reply = {'ok': {'items': [], 'total': 6}}
+    elif op == 'list_runs' and args == {'concurrency_key': 'ws:1', 'status': 'queued'}:
+        reply = {'ok': {'items': [], 'total': 1}}
     elif op == 'children' and args == {'id': 'parent-1', 'node': 'map', 'limit': 10}:
         reply = {'ok': {'items': [], 'total': 0}}
     elif op == 'launch' and args == {'name': 'demo', 'input': [False, 123456789012345678901234567890]}:
@@ -86,6 +88,17 @@ for line in sys.stdin:
         )
         .await,
         (StatusCode::OK, json!({"items": [], "total": 6})),
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::GET,
+            "/api/v1/runs?concurrency_key=ws%3A1&status=queued",
+            &local,
+            ""
+        )
+        .await,
+        (StatusCode::OK, json!({"items": [], "total": 1})),
     );
     assert_eq!(
         send(
