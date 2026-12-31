@@ -80,9 +80,15 @@ def _native():
         if sys.platform.startswith("linux")
         else next(sys_tags()).platform
     )
-    if sys.platform == "darwin" and os.environ.get("MACOSX_DEPLOYMENT_TARGET"):
-        deployment = tuple(int(part) for part in os.environ["MACOSX_DEPLOYMENT_TARGET"].split("."))
-        platform = next(mac_platforms(version=deployment[:2]))
+    if sys.platform == "darwin":
+        target_arch = {"aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64"}.get(
+            env.get("CARGO_BUILD_TARGET", "")
+        )
+        if os.environ.get("MACOSX_DEPLOYMENT_TARGET"):
+            deployment = tuple(int(part) for part in os.environ["MACOSX_DEPLOYMENT_TARGET"].split("."))
+            platform = next(mac_platforms(version=deployment[:2], arch=target_arch))
+        elif target_arch is not None:
+            platform = next(mac_platforms(arch=target_arch))
     if free_threaded:
         python_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
         tag = f"{python_tag}-{python_tag}t-{platform}"
