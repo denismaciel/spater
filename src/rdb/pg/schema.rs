@@ -5,7 +5,11 @@ use crate::rdb::Result;
 
 /// Schema migrations, applied on connect; migration N brings the database
 /// to version N.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("schema_2.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("schema_2.sql"),
+    include_str!("schema_3.sql"),
+];
 const SCHEMA_VERSION: i32 = MIGRATIONS.len() as i32;
 const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS pyasynq_schema_version (
     version integer PRIMARY KEY,
@@ -20,7 +24,9 @@ const FULL_SCHEMA_SQL: &str = concat!(
     include_str!("schema.sql"),
     "\nINSERT INTO pyasynq_schema_version (version) VALUES (1);\n\n",
     include_str!("schema_2.sql"),
-    "\nINSERT INTO pyasynq_schema_version (version) VALUES (2);\n",
+    "\nINSERT INTO pyasynq_schema_version (version) VALUES (2);\n\n",
+    include_str!("schema_3.sql"),
+    "\nINSERT INTO pyasynq_schema_version (version) VALUES (3);\n",
 );
 
 /// The full migration as one static SQL script, for applying it with an

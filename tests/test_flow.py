@@ -232,3 +232,175 @@ def test_kwargs_and_after_binding_and_validation() -> None:
             return f.step(combine, kwargs={"a": a, "b": s})
 
     assert "bad-input" in exc.value.codes
+
+
+def test_keyed_call_definition_validation_and_digest_invariance() -> None:
+    def echo(x: int) -> int:
+        return x
+
+    def key_for(x: int) -> str:
+        return f"lane:{x}"
+
+    def merge_ints(a: int, b: int) -> int:
+        return a + b
+
+    def make_key(x: int) -> str:
+        return f"dyn:{x}"
+
+    @Job.define("child")
+    def CHILD(f: Builder, x: Ref[int]) -> Ref[int]:
+        return f.step(echo, x)
+
+    @Job.define("parent_unkeyed")
+    def UNKEYED(f: Builder, x: Ref[int]) -> Ref[int]:
+        return f.call(CHILD, x)
+
+    # Unkeyed calls must omit concurrency_key / coalesce from serialized JSON for digest compatibility.
+    assert "concurrency_key" not in UNKEYED.to_json()
+    assert "coalesce" not in UNKEYED.to_json()
+
+    @Job.define("parent_keyed")
+    def KEYED(f: Builder, x: Ref[int]) -> Ref[int]:
+        k = f.step(make_key, x)
+        a = f.call(CHILD, x, name="const_key", concurrency_key="fixed", coalesce=merge_ints)
+        b = f.call(CHILD, a, name="ref_key", concurrency_key=k)
+        f.try_call(CHILD, b, name="fn_key", concurrency_key=key_for, coalesce=merge_ints)
+        return b
+
+    assert "concurrency_key" in KEYED.to_json()
+    assert "coalesce" in KEYED.to_json()
+
+    # Reject empty concurrency_key, coalesce without key, lambdas, async functions, and wrong types.
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_empty_key")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, concurrency_key="   ")
+
+    assert "bad-option" in exc.value.codes
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_coalesce_no_key")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, coalesce=merge_ints)
+
+    assert "bad-option" in exc.value.codes
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_lambda_key")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, concurrency_key=lambda v: f"k:{v}")
+
+    assert "lambda" in str(exc.value).lower()
+
+    async def async_key(x: int) -> str:
+        return f"k:{x}"
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_async_key")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, concurrency_key=cast(Any, async_key))
+
+    assert "bad-option" in exc.value.codes
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_ref_key")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, concurrency_key=cast(Any, x))
+
+    assert "type-mismatch" in exc.value.codes
+
+    async def async_merge(a: int, b: int) -> int:
+        return a + b
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_async_coalesce")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, concurrency_key="k", coalesce=cast(Any, async_merge))
+
+    assert "bad-option" in exc.value.codes
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_lambda_coalesce")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(CHILD, x, concurrency_key="k", coalesce=lambda a, b: a + b)
+
+    assert "lambda" in str(exc.value).lower()
+
+
+def test_declarative_job_concurrency_and_coalesce_policies() -> None:
+    def echo(x: int) -> int:
+        return x
+
+    def key_for(x: int) -> str:
+        return f"lane:{x}"
+
+    def merge_ints(a: int, b: int) -> int:
+        return a + b
+
+    @Job.define("declared_child", concurrency_key=key_for, coalesce=merge_ints)
+    def DECLARED_CHILD(f: Builder, x: Ref[int]) -> Ref[int]:
+        return f.step(echo, x)
+
+    @Job.define("declared_policy", concurrency_key="fixed", coalesce="keep_latest")
+    def DECLARED_POLICY(f: Builder, x: Ref[int]) -> Ref[int]:
+        return f.step(echo, x)
+
+    @Job.define("plain_child")
+    def PLAIN_CHILD(f: Builder, x: Ref[int]) -> Ref[int]:
+        return f.step(echo, x)
+
+    assert "concurrency_key" not in PLAIN_CHILD.to_dict()
+    assert "coalesce" not in PLAIN_CHILD.to_dict()
+    assert DECLARED_CHILD.to_dict()["concurrency_key"]["fn"].endswith(".key_for")
+    assert DECLARED_CHILD.to_dict()["coalesce"]["fn"].endswith(".merge_ints")
+    assert DECLARED_POLICY.to_dict()["concurrency_key"] == {"literal": "fixed"}
+    assert DECLARED_POLICY.to_dict()["coalesce"] == {"policy": "keep_latest"}
+
+    @Job.define("parent_inherits_and_overrides")
+    def PARENT(f: Builder, x: Ref[int]) -> Ref[int]:
+        a = f.call(DECLARED_CHILD, x, name="inherited")
+        b = f.call(DECLARED_CHILD, a, name="barrier", coalesce=None)
+        c = f.call(DECLARED_CHILD, b, name="inline_opt_out", concurrency_key=None)
+        d = f.call(DECLARED_CHILD, c, name="keep_first_override", coalesce="keep_first")
+        return d
+
+    nodes = {n["id"]: n for n in PARENT.to_dict()["scope"]["nodes"]}
+    assert nodes["inherited"]["concurrency_key"]["fn"].endswith(".key_for")
+    assert nodes["inherited"]["coalesce"]["fn"].endswith(".merge_ints")
+    assert nodes["barrier"]["concurrency_key"]["fn"].endswith(".key_for")
+    assert "coalesce" not in nodes["barrier"]
+    assert "concurrency_key" not in nodes["inline_opt_out"]
+    assert "coalesce" not in nodes["inline_opt_out"]
+    assert nodes["keep_first_override"]["coalesce"] == {"policy": "keep_first"}
+
+    # Validation on @Job.define
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_job_coalesce_without_key", coalesce="keep_latest")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.step(echo, x)
+
+    assert "bad-option" in exc.value.codes
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_job_coalesce_str", concurrency_key="k", coalesce=cast(Any, "invalid"))
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.step(echo, x)
+
+    assert "bad-option" in exc.value.codes
+
+    with pytest.raises(FlowError) as exc:
+
+        @Job.define("bad_override_coalesce_with_null_key")
+        def _(f: Builder, x: Ref[int]) -> Ref[int]:
+            return f.call(DECLARED_CHILD, x, concurrency_key=None, coalesce="keep_latest")
+
+    assert "bad-option" in exc.value.codes

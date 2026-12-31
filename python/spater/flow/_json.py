@@ -9,6 +9,7 @@ from typing import Any
 from ._nodes import (
     Job,
     PerWorker,
+    Ref,
     _BranchNode,
     _CallNode,
     _FailNode,
@@ -38,6 +39,12 @@ def job_to_dict(job: Job[Any, Any]) -> dict[str, Any]:
     }
     if job._on_fail is not None:
         data["on_fail"] = _node(job._on_fail, sigs)
+    if job.concurrency_key is not None:
+        data["concurrency_key"] = (
+            {"literal": job.concurrency_key} if isinstance(job.concurrency_key, str) else _fn(job.concurrency_key, sigs)
+        )
+    if job.coalesce is not None:
+        data["coalesce"] = {"policy": job.coalesce} if isinstance(job.coalesce, str) else _fn(job.coalesce, sigs)
     return data
 
 
@@ -121,7 +128,7 @@ def _node(node: _Node, sigs: Signatures) -> dict[str, Any]:
                 out["meta"] = dict(node.meta)
             return out
         case _CallNode():
-            return {
+            out_call: dict[str, Any] = {
                 "kind": "try_call" if node.settled else "call",
                 "id": node.id,
                 "arg": None if node.arg is None else node.arg._source,
@@ -129,6 +136,18 @@ def _node(node: _Node, sigs: Signatures) -> dict[str, Any]:
                 "after": list(node.after),
                 "deps": list(node.deps),
             }
+            if node.concurrency_key is not None:
+                if isinstance(node.concurrency_key, str):
+                    out_call["concurrency_key"] = {"literal": node.concurrency_key}
+                elif isinstance(node.concurrency_key, Ref):
+                    out_call["concurrency_key"] = {"ref": node.concurrency_key._source}
+                else:
+                    out_call["concurrency_key"] = _fn(node.concurrency_key, sigs)
+            if node.coalesce is not None:
+                out_call["coalesce"] = (
+                    {"policy": node.coalesce} if isinstance(node.coalesce, str) else _fn(node.coalesce, sigs)
+                )
+            return out_call
         case _MapNode():
             return {
                 "kind": "map_settled" if node.settled else "map",

@@ -251,6 +251,27 @@ impl RedisRdb {
         status_to_result(n)
     }
 
+    pub async fn enqueue_keyed(
+        &self,
+        _msg: &TaskMessage,
+        _concurrency_key: &str,
+        _coalesce: Option<crate::client::CoalescePolicy>,
+    ) -> Result<crate::client::TaskInfo> {
+        Err(Error::FailedPrecondition(
+            "concurrency_key is only supported on Postgres and memory:// backends".into(),
+        ))
+    }
+
+    pub async fn list_by_concurrency_key(
+        &self,
+        _concurrency_key: &str,
+        _queue: Option<&str>,
+    ) -> Result<Vec<crate::client::TaskInfo>> {
+        Err(Error::FailedPrecondition(
+            "concurrency_key is only supported on Postgres and memory:// backends".into(),
+        ))
+    }
+
     pub async fn schedule(&self, msg: &TaskMessage, process_at_unix: i64) -> Result<()> {
         let mut inv = SCHEDULE.prepare_invoke();
         inv.key(base::task_key(&msg.queue, &msg.id))

@@ -43,6 +43,7 @@ pub struct QueueStats {
     pub archived: i64,
     pub completed: i64,
     pub aggregating: i64,
+    pub queued: i64,
     pub processed: i64,
     pub failed: i64,
     pub processed_total: i64,

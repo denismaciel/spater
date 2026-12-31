@@ -106,7 +106,7 @@ def test_schema_applied_externally(pg_url):
         spater.Client(pg_url).enqueue("t")
         spater.Client(pg_url)
         versions = conn.execute("SELECT version FROM pyasynq_schema_version ORDER BY version").fetchall()
-    assert versions == [(1,), (2,)]
+    assert versions == [(1,), (2,), (3,)]
 
 
 def test_migrates_older_schema_on_connect(pg_url):
@@ -115,7 +115,7 @@ def test_migrates_older_schema_on_connect(pg_url):
         conn.execute("DELETE FROM pyasynq_schema_version WHERE version > 1")
         spater.Client(pg_url).enqueue("t")
         versions = conn.execute("SELECT version FROM pyasynq_schema_version ORDER BY version").fetchall()
-    assert versions == [(1,), (2,)]
+    assert versions == [(1,), (2,), (3,)]
 
 
 def test_bad_url_raises_broker_error():

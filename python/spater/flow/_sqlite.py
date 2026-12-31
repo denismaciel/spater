@@ -71,6 +71,40 @@ class SQLiteTransaction:
         ).fetchone()
         return row[0] if row else None
 
+    async def waiter_target(self, waiter_run_id: str, waiter_node_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT target_run_id FROM flow_waiters WHERE waiter_run_id=? AND waiter_node_id=?",
+            (waiter_run_id, waiter_node_id),
+        ).fetchone()
+        return row[0] if row else None
+
+    async def add_waiter(
+        self, target_run_id: str, waiter_root_id: str, waiter_run_id: str, waiter_node_id: str
+    ) -> None:
+        self.conn.execute(
+            """INSERT INTO flow_waiters (target_run_id, waiter_root_id, waiter_run_id, waiter_node_id)
+               VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+            (target_run_id, waiter_root_id, waiter_run_id, waiter_node_id),
+        )
+
+    async def remove_waiter(self, waiter_run_id: str, waiter_node_id: str) -> None:
+        self.conn.execute(
+            "DELETE FROM flow_waiters WHERE waiter_run_id=? AND waiter_node_id=?",
+            (waiter_run_id, waiter_node_id),
+        )
+
+    async def remove_waiters_for_root(self, waiter_root_id: str) -> None:
+        self.conn.execute("DELETE FROM flow_waiters WHERE waiter_root_id=?", (waiter_root_id,))
+
+    async def waiters_for_target(self, target_run_id: str) -> list[str]:
+        return [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT DISTINCT waiter_root_id FROM flow_waiters WHERE target_run_id=? ORDER BY waiter_root_id",
+                (target_run_id,),
+            )
+        ]
+
     async def lock_root(self, id: str, share: bool, record: bool) -> tuple[int, str] | None:
         row = self.conn.execute(
             "SELECT generation,status,record FROM flow_runs WHERE id=? AND root_id=id", (id,)

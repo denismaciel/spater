@@ -68,6 +68,8 @@ def enqueue_statement(
     ``"numeric"`` gives ``$1`` (asyncpg)."""
     if "unique" in options:
         raise ValueError("unique tasks can't be enqueued by SQL; use the client")
+    if "concurrency_key" in options or "coalesce" in options:
+        raise ValueError("keyed tasks can't be enqueued by SQL; use the client")
     sql, params, info = _core.pg_enqueue_statement(task_type, payload, paramstyle=paramstyle, **options)
     return EnqueueStatement(sql, params, info)
 

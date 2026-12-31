@@ -10,10 +10,12 @@ import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
+from enum import Enum
 from types import GenericAlias, MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Literal, NewType, NoReturn, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NewType, NoReturn, TypeVar, cast, overload
 
 from spater.context import Context
+from spater.options import CoalescePolicy
 
 from ._types import (
     CallMode,
@@ -47,6 +49,14 @@ R = TypeVar("R")
 C = TypeVar("C")
 
 DuplicatePolicy = Literal["fail", "use_existing"]
+FlowCoalesce = CoalescePolicy | Callable[[InT, InT], InT]
+
+
+class _UnsetType(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Final = _UnsetType.UNSET
 
 _STORABLE = "use a dataclass, a pydantic model, an Enum or a JSON scalar"
 _TERMINAL = object()
@@ -200,6 +210,8 @@ class _CallNode:
     deps: tuple[str, ...]
     returns: Ty
     settled: bool
+    concurrency_key: str | Ref[str] | Callable[..., str] | None = None
+    coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -630,6 +642,8 @@ class Builder:
         *,
         name: str | None = None,
         after: After = None,
+        concurrency_key: str | Ref[str] | Callable[[], str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[None, None], None] | None | _UnsetType = _UNSET,
     ) -> Ref[None]: ...
 
     @overload
@@ -640,6 +654,8 @@ class Builder:
         *,
         name: str | None = None,
         after: After = None,
+        concurrency_key: str | Ref[str] | Callable[[], str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[None, None], None] | None | _UnsetType = _UNSET,
     ) -> Ref[ChildOutT]: ...
 
     @overload
@@ -650,6 +666,8 @@ class Builder:
         *,
         name: str | None = None,
         after: After = None,
+        concurrency_key: str | Ref[str] | Callable[[ItemT], str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[ItemT, ItemT], ItemT] | None | _UnsetType = _UNSET,
     ) -> Ref[None]: ...
 
     @overload
@@ -660,6 +678,8 @@ class Builder:
         *,
         name: str | None = None,
         after: After = None,
+        concurrency_key: str | Ref[str] | Callable[[ItemT], str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[ItemT, ItemT], ItemT] | None | _UnsetType = _UNSET,
     ) -> Ref[ChildOutT]: ...
 
     def call(
@@ -669,28 +689,59 @@ class Builder:
         *,
         name: str | None = None,
         after: After = None,
+        concurrency_key: str | Ref[str] | Callable[..., str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None | _UnsetType = _UNSET,
     ) -> Ref[Any]:
         """Run a single child invocation of `job` and return its output Ref."""
-        return self._call(job, arg, name, after, settled=False)
+        return self._call(job, arg, name, after, settled=False, concurrency_key=concurrency_key, coalesce=coalesce)
 
     @overload
     def try_call(
-        self, job: Job[None, ChildOutT], arg: None = None, *, name: str | None = None, after: After = None
+        self,
+        job: Job[None, ChildOutT],
+        arg: None = None,
+        *,
+        name: str | None = None,
+        after: After = None,
+        concurrency_key: str | Ref[str] | Callable[[], str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[None, None], None] | None | _UnsetType = _UNSET,
     ) -> Ref[Succeeded[ChildOutT] | Failed]: ...
 
     @overload
     def try_call(
-        self, job: Job[ItemT, ChildOutT], arg: Ref[ItemT], *, name: str | None = None, after: After = None
+        self,
+        job: Job[ItemT, ChildOutT],
+        arg: Ref[ItemT],
+        *,
+        name: str | None = None,
+        after: After = None,
+        concurrency_key: str | Ref[str] | Callable[[ItemT], str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[ItemT, ItemT], ItemT] | None | _UnsetType = _UNSET,
     ) -> Ref[Succeeded[ChildOutT] | Failed]: ...
 
     def try_call(
-        self, job: Job[Any, Any], arg: Ref[Any] | None = None, *, name: str | None = None, after: After = None
+        self,
+        job: Job[Any, Any],
+        arg: Ref[Any] | None = None,
+        *,
+        name: str | None = None,
+        after: After = None,
+        concurrency_key: str | Ref[str] | Callable[..., str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None | _UnsetType = _UNSET,
     ) -> Ref[Any]:
         """Run a child and return its terminal outcome, isolating failure from this job."""
-        return self._call(job, arg, name, after, settled=True)
+        return self._call(job, arg, name, after, settled=True, concurrency_key=concurrency_key, coalesce=coalesce)
 
     def _call(
-        self, job: Job[Any, Any], arg: Ref[Any] | None, name: str | None, after: After, *, settled: bool
+        self,
+        job: Job[Any, Any],
+        arg: Ref[Any] | None,
+        name: str | None,
+        after: After,
+        *,
+        settled: bool,
+        concurrency_key: str | Ref[str] | Callable[..., str] | None | _UnsetType = _UNSET,
+        coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None | _UnsetType = _UNSET,
     ) -> Ref[Any]:
         fallback = f"call_{job.name}" if isinstance(job, Job) else "call"
         node_id = self._state.register_name(name, fallback)
@@ -718,6 +769,42 @@ class Builder:
                             node_id,
                             f"child job {job.name!r} expects {normalize(job.input)}, got {checked_arg._ty}",
                         )
+        effective_key: str | Ref[str] | Callable[..., str] | None = (
+            job.concurrency_key if isinstance(concurrency_key, _UnsetType) else concurrency_key
+        )
+        effective_coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None = (
+            (job.coalesce if effective_key is not None else None) if isinstance(coalesce, _UnsetType) else coalesce
+        )
+        checked_key: str | Ref[str] | Callable[..., str] | None = None
+        if effective_key is not None:
+            if isinstance(effective_key, Ref):
+                key_ref = self._check_ref(effective_key, node_id, "concurrency_key")
+                if key_ref is not None:
+                    if not assignable(key_ref._ty, Ty.of(str)):
+                        self._state.add(
+                            "type-mismatch",
+                            node_id,
+                            f"concurrency_key must be str, got {key_ref._ty}",
+                        )
+                    else:
+                        checked_key = key_ref
+                        if key_ref._scope == self._scope_id and key_ref._source not in ("$input", "$case"):
+                            deps.append(key_ref._source)
+            else:
+                checked_key = _check_concurrency_key(
+                    effective_key,
+                    job.input,
+                    self._state,
+                    node_id,
+                    allow_ref=True,
+                )
+        checked_coalesce = _check_coalesce(
+            effective_coalesce,
+            job.input,
+            self._state,
+            node_id,
+            has_key=effective_key is not None,
+        )
         deps.extend(after_deps)
         returns = normalize(job.output)
         if settled:
@@ -731,6 +818,8 @@ class Builder:
                 after=after_ids,
                 deps=tuple(dict.fromkeys(deps)),
                 returns=returns,
+                concurrency_key=checked_key,
+                coalesce=checked_coalesce,
             )
         )
         return self._ref(node_id, returns, node_id)
@@ -1065,10 +1154,98 @@ def _unwrap_ref_annotation(ann: Any, where: str, role: str, state: _BuildState) 
     return inner, ty
 
 
+def _check_concurrency_key(
+    concurrency_key: Any,
+    input_ann: Any,
+    state: _BuildState,
+    where: str,
+    *,
+    allow_ref: bool = False,
+) -> str | Callable[..., str] | None:
+    if isinstance(concurrency_key, str):
+        if not concurrency_key.strip():
+            state.add("bad-option", where, "concurrency_key must be a non-empty string")
+            return None
+        return concurrency_key
+    if callable(concurrency_key) and not isinstance(concurrency_key, type):
+        key_sig = state.sig(concurrency_key, where)
+        if key_sig is None:
+            return None
+        expected_arity = 0 if input_ann is None else 1
+        if key_sig.is_async or not assignable(key_sig.returns, Ty.of(str)):
+            state.add("bad-option", where, "concurrency_key function must be sync and return str")
+            return None
+        if len(key_sig.params) != expected_arity:
+            state.add("bad-option", where, f"concurrency_key function must take {expected_arity} parameter(s)")
+            return None
+        if expected_arity == 1 and (
+            key_sig.params[0].kind == inspect.Parameter.KEYWORD_ONLY
+            or not assignable(normalize(input_ann), key_sig.params[0].ty)
+        ):
+            state.add("type-mismatch", where, f"concurrency_key parameter cannot accept {normalize(input_ann)}")
+            return None
+        return cast(Callable[..., str], concurrency_key)
+    expected_desc = (
+        "a non-empty string, Ref[str], or named sync function"
+        if allow_ref
+        else "a non-empty string or named sync function"
+    )
+    state.add("bad-option", where, f"concurrency_key must be {expected_desc}")
+    return None
+
+
+def _check_coalesce(
+    coalesce: Any,
+    input_ann: Any,
+    state: _BuildState,
+    where: str,
+    *,
+    has_key: bool,
+) -> CoalescePolicy | Callable[[Any, Any], Any] | None:
+    if coalesce is None:
+        return None
+    if not has_key:
+        state.add("bad-option", where, "coalesce requires concurrency_key")
+        return None
+    if isinstance(coalesce, str):
+        if coalesce in ("keep_latest", "keep_first"):
+            return cast(CoalescePolicy, coalesce)
+        state.add("bad-option", where, "coalesce must be 'keep_latest', 'keep_first', or a named sync function")
+        return None
+    if not callable(coalesce) or isinstance(coalesce, type):
+        state.add("bad-option", where, "coalesce must be 'keep_latest', 'keep_first', or a named sync function")
+        return None
+    coal_sig = state.sig(coalesce, where)
+    if coal_sig is None:
+        return None
+    in_ty = normalize(input_ann)
+    if coal_sig.is_async:
+        state.add("bad-option", where, "coalesce must be a synchronous callable")
+        return None
+    if len(coal_sig.params) != 2 or any(p.kind == inspect.Parameter.KEYWORD_ONLY for p in coal_sig.params):
+        state.add("bad-option", where, "coalesce must take two positional parameters (queued, incoming)")
+        return None
+    if not assignable(in_ty, coal_sig.params[0].ty) or not assignable(in_ty, coal_sig.params[1].ty):
+        state.add("type-mismatch", where, f"coalesce parameters must accept {in_ty}")
+        return None
+    if not assignable(coal_sig.returns, in_ty):
+        state.add("type-mismatch", where, f"coalesce return {coal_sig.returns} does not fit input {in_ty}")
+        return None
+    return cast(Callable[[Any, Any], Any], coalesce)
+
+
 class _JobDecorator:
-    def __init__(self, name: str, provides: Sequence[PerWorker | PerStep]) -> None:
+    def __init__(
+        self,
+        name: str,
+        provides: Sequence[PerWorker | PerStep],
+        concurrency_key: str | Callable[..., str] | None = None,
+        coalesce: CoalescePolicy | Callable[..., Any] | None = None,
+    ) -> None:
         self._name = name
         self._provides = provides
+        self._concurrency_key = concurrency_key
+        self._coalesce = coalesce
 
     @overload
     def __call__(self, fn: Callable[[Builder, Ref[InT]], Ref[OutT]]) -> Job[InT, OutT]: ...
@@ -1085,11 +1262,16 @@ class _JobDecorator:
     def __call__(self, fn: Callable[..., Any]) -> Job[Any, Any]:
         frame = inspect.currentframe()
         localns = dict(frame.f_back.f_locals) if frame is not None and frame.f_back is not None else None
-        return _build_job(self._name, fn, self._provides, localns)
+        return _build_job(self._name, fn, self._provides, localns, self._concurrency_key, self._coalesce)
 
 
 def _build_job(
-    name: str, fn: Callable[..., Any], provides: Sequence[PerWorker | PerStep], localns: dict[str, Any] | None
+    name: str,
+    fn: Callable[..., Any],
+    provides: Sequence[PerWorker | PerStep],
+    localns: dict[str, Any] | None,
+    concurrency_key: str | Callable[..., str] | None = None,
+    coalesce: CoalescePolicy | Callable[..., Any] | None = None,
 ) -> Job[Any, Any]:
     state = _BuildState(name, provides, localns)
     if not isinstance(name, str) or not name:
@@ -1167,6 +1349,17 @@ def _build_job(
             else:
                 output_ann = _ty_to_annotation(output_ref._ty)
 
+    checked_job_key = (
+        _check_concurrency_key(concurrency_key, input_ann, state, "job") if concurrency_key is not None else None
+    )
+    checked_job_coalesce = _check_coalesce(
+        coalesce,
+        input_ann,
+        state,
+        "job",
+        has_key=concurrency_key is not None,
+    )
+
     if state.problems:
         raise FlowError(str(name), state.problems)
 
@@ -1179,6 +1372,8 @@ def _build_job(
         _root=root,
         _signatures=state.signatures,
         _on_fail=state.on_fail,
+        concurrency_key=checked_job_key,
+        coalesce=checked_job_coalesce,
     )
 
 
@@ -1211,6 +1406,8 @@ class Job(Generic[InT, OutT]):
     _root: _Scope = field(repr=False, compare=False)
     _signatures: Signatures = field(repr=False, compare=False)
     _on_fail: _StepNode | None = field(default=None, repr=False, compare=False)
+    concurrency_key: str | Callable[..., str] | None = None
+    coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None = None
     _definition_json: str = field(init=False, repr=False, compare=False)
     _digest: str = field(init=False, repr=False, compare=False)
     _graph_cache: Graph | None = field(init=False, default=None, repr=False, compare=False)
@@ -1225,9 +1422,15 @@ class Job(Generic[InT, OutT]):
         object.__setattr__(self, "_digest", hashlib.sha256(encoded.encode()).hexdigest())
 
     @staticmethod
-    def define(name: str, *, provides: Sequence[PerWorker | PerStep] = ()) -> _JobDecorator:
+    def define(
+        name: str,
+        *,
+        provides: Sequence[PerWorker | PerStep] = (),
+        concurrency_key: str | Callable[..., str] | None = None,
+        coalesce: CoalescePolicy | Callable[..., Any] | None = None,
+    ) -> _JobDecorator:
         """Define and validate a typed workflow DAG from a wiring function."""
-        return _JobDecorator(name, provides)
+        return _JobDecorator(name, provides, concurrency_key, coalesce)
 
     def to_dict(self) -> dict[str, Any]:
         return cast(dict[str, Any], json.loads(self._definition_json))

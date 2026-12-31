@@ -91,6 +91,8 @@ Defaults set on `@app.task(...)` (`TaskOptions`) apply to every enqueue and can 
 | `retention` | `float \| timedelta` | None (`0`) | How long to keep a completed task and its result before the janitor deletes it. Values in `(0, 1s)` raise `ValueError`. Required for `wait_result`. |
 | `group` | `str` | None | Group key for batch aggregation. Cannot be empty or whitespace. |
 | `headers` | `dict[str, str]` | `{}` | String metadata attached to the task. Per-call `headers` replaces task-default `headers`. The codec adds `"content-type"` unless already set. |
+| `concurrency_key` | `str \| Callable[[P], str]` | None | Per-key serialization lane (Postgres and `memory://` only). `@app.task` accepts either a static string or a synchronous key function derived from the payload (e.g. `lambda p: f"ws:{p.workspace_id}"`); per-call `.enqueue(...)` accepts a `str` override or `None` to opt out. At most one task per key is `pending`, `active`, or `retry` across all workers; additional enqueues wait in `"queued"` state in FIFO order and are promoted automatically when the active owner completes or archives. Cannot be combined with `group`, `unique`, `process_at`, or `process_in`. |
+| `coalesce` | `"keep_latest" \| "keep_first"` | None | Requires `concurrency_key`. Declaratively merges an incoming enqueue into the trailing `"queued"` coalescable task for the same key, queue, and task type (incrementing `TaskInfo.coalesced_count`) in pure Rust/SQL without touching the active/pending head. Pass `coalesce=None` on an enqueue to override a task default and create a FIFO barrier. |
 
 ### Enqueue-only options (`EnqueueOptions`)
 

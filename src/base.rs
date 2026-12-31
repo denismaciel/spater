@@ -35,6 +35,7 @@ pub enum TaskState {
     Archived,
     Completed,
     Aggregating,
+    Queued,
 }
 
 impl TaskState {
@@ -47,6 +48,7 @@ impl TaskState {
             TaskState::Archived => "archived",
             TaskState::Completed => "completed",
             TaskState::Aggregating => "aggregating",
+            TaskState::Queued => "queued",
         }
     }
 
@@ -59,6 +61,7 @@ impl TaskState {
             "archived" => TaskState::Archived,
             "completed" => TaskState::Completed,
             "aggregating" => TaskState::Aggregating,
+            "queued" => TaskState::Queued,
             _ => return None,
         })
     }
@@ -442,6 +445,7 @@ mod tests {
             TaskState::Archived,
             TaskState::Completed,
             TaskState::Aggregating,
+            TaskState::Queued,
         ] {
             assert_eq!(TaskState::parse(s.as_str()), Some(s));
         }

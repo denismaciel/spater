@@ -41,14 +41,16 @@ impl FlowStore {
         // Read the catalog in the current statement snapshot after waiting
         // for the advisory lock. A lookup by the index name alone can reuse
         // a negative catalog cache entry from before another writer's DDL.
-        const READY: &str = "SELECT count(*) = 4 FROM pg_index i
+        const READY: &str = "SELECT count(*) = 6 FROM pg_index i
             JOIN pg_class c ON c.oid = i.indexrelid
-            WHERE i.indrelid = to_regclass('flow_runs')
+            WHERE i.indrelid IN (to_regclass('flow_runs'), to_regclass('flow_waiters'))
             AND c.relname IN (
                 'flow_runs_lineage_unindexed',
                 'flow_runs_active_key',
                 'flow_runs_queued_key',
-                'flow_runs_concurrency_key_started'
+                'flow_runs_concurrency_key_started',
+                'flow_waiters_target',
+                'flow_waiters_root'
             )
             AND i.indisvalid";
         if conn.query_one(READY, &[]).await?.get::<_, bool>(0) {
@@ -187,12 +189,20 @@ impl FlowTransaction {
         let (generation, status, record) = state;
         let (job, started, rerun, concurrency_key) = history;
         let client = self.client().await?;
-        let inserted = execute_cached(
-            &*client,
+        let sql = if parent.is_none() {
             "INSERT INTO flow_runs
                 (id, root_id, definition, parent_id, parent_node, parent_attempt, item_index,
                  generation, status, record, workflow_key, started_at, rerun_source, concurrency_key)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING",
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO NOTHING"
+        } else {
+            "INSERT INTO flow_runs
+                (id, root_id, definition, parent_id, parent_node, parent_attempt, item_index,
+                 generation, status, record, workflow_key, started_at, rerun_source, concurrency_key)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING"
+        };
+        let inserted = execute_cached(
+            &*client,
+            sql,
             &[
                 &id,
                 &root,
@@ -229,7 +239,7 @@ impl FlowTransaction {
         let client = self.client().await?;
         execute_cached(
             &*client,
-            "SELECT pg_advisory_xact_lock(hashtext('spater_flow_key'), hashtext($1))",
+            "SELECT pg_advisory_xact_lock(hashtextextended('spater_flow_key:' || $1, 0))",
             &[&key],
         )
         .await?;
@@ -263,6 +273,69 @@ impl FlowTransaction {
         Ok(query_opt_cached(&*client, sql, &[&key])
             .await?
             .map(|r| r.get(0)))
+    }
+
+    pub async fn waiter_target(
+        &self,
+        waiter_run_id: String,
+        waiter_node_id: String,
+    ) -> Result<Option<String>> {
+        let client = self.client().await?;
+        Ok(query_opt_cached(
+            &*client,
+            "SELECT target_run_id FROM flow_waiters WHERE waiter_run_id = $1 AND waiter_node_id = $2",
+            &[&waiter_run_id, &waiter_node_id],
+        )
+        .await?
+        .map(|r| r.get(0)))
+    }
+
+    pub async fn add_waiter(
+        &self,
+        target_run_id: String,
+        waiter_root_id: String,
+        waiter_run_id: String,
+        waiter_node_id: String,
+    ) -> Result<()> {
+        let client = self.client().await?;
+        execute_cached(
+            &*client,
+            "INSERT INTO flow_waiters (target_run_id, waiter_root_id, waiter_run_id, waiter_node_id)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            &[&target_run_id, &waiter_root_id, &waiter_run_id, &waiter_node_id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_waiter(&self, waiter_run_id: String, waiter_node_id: String) -> Result<()> {
+        let client = self.client().await?;
+        execute_cached(
+            &*client,
+            "DELETE FROM flow_waiters WHERE waiter_run_id = $1 AND waiter_node_id = $2",
+            &[&waiter_run_id, &waiter_node_id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_waiters_for_root(&self, waiter_root_id: String) -> Result<()> {
+        let client = self.client().await?;
+        execute_cached(
+            &*client,
+            "DELETE FROM flow_waiters WHERE waiter_root_id = $1",
+            &[&waiter_root_id],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn waiters_for_target(&self, target_run_id: String) -> Result<Vec<String>> {
+        self.records(
+            "SELECT DISTINCT waiter_root_id FROM flow_waiters WHERE target_run_id = $1 ORDER BY waiter_root_id",
+            &[&target_run_id],
+        )
+        .await
     }
 
     pub async fn lock_root(

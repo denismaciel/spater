@@ -310,25 +310,48 @@ Key `FlowQueue` details:
 
 ### Per-key serialization and coalescing
 
-Pass `concurrency_key=` to `FlowQueue.enqueue(...)` to guarantee at most one active run per key across all workers:
+Declare a job's serialization lane directly on `@Job.define(...)` — or pass `concurrency_key=` / `coalesce=` per call on `FlowQueue.enqueue(...)`, `f.call(...)`, or `f.try_call(...)` — to guarantee at most one active run per key across all workers:
 
 ```python
-def merge_batches(queued: Batch, incoming: Batch) -> Batch:
-    return Batch(items=list(dict.fromkeys([*queued.items, *incoming.items])))
+def workspace_key(batch: Batch) -> str:
+    return f"workspace:{batch.workspace_id}"
 
-run_id = await queue.enqueue(
-    SYNC_WORKSPACE,
-    Batch(items=["doc-1"]),
-    concurrency_key=f"workspace:{workspace_id}",
-    coalesce=merge_batches,
-)
+def merge_batches(queued: Batch, incoming: Batch) -> Batch:
+    return Batch(
+        workspace_id=incoming.workspace_id,
+        items=list(dict.fromkeys([*queued.items, *incoming.items])),
+    )
+
+@Job.define("sync_workspace", concurrency_key=workspace_key, coalesce=merge_batches)
+def SYNC_WORKSPACE(f: Builder, batch: Ref[Batch]) -> Ref[SyncResult]:
+    return f.step(apply_batch, batch)
+
+# Automatically serialized on workspace_key(batch) and coalesced via merge_batches:
+run_id = await queue.enqueue(SYNC_WORKSPACE, Batch(workspace_id="ws-1", items=["doc-1"]))
+
+# Per-call overrides:
+# - coalesce=None creates a FIFO barrier (queued behind active work without coalescing)
+# - concurrency_key=None opts out of keying for that call
+barrier_id = await queue.enqueue(SYNC_WORKSPACE, Batch(workspace_id="ws-1", items=["doc-2"]), coalesce=None)
 ```
 
+- **Declarative defaults with per-call overrides:** `@Job.define(..., concurrency_key=..., coalesce=...)` attaches the lane policy to the job itself so every `FlowQueue.enqueue(...)`, `f.call(...)`, and `f.try_call(...)` inherits it automatically. Pass `coalesce=None` to force a non-coalescing FIFO barrier, `concurrency_key=None` to run unkeyed, or an explicit key/policy to override the default.
 - **Leading-edge execution:** when no run is active for `concurrency_key`, the first enqueued run starts immediately (`status="running"`).
 - **Durable FIFO queue:** while an active run is `running` (including while parked in `f.sleep(...)` or retry backoff), subsequent enqueues for the same `concurrency_key` are persisted in `flow_runs` with `status="queued"` and no broker task yet. They are immediately visible to `runner.inspect(run_id)` and `Operations.list_runs(concurrency_key=..., status="queued")`.
-- **Coalescing:** when `coalesce(queued_input, incoming_input)` is supplied (a pure synchronous function), an incoming enqueue merges into the trailing `queued` coalescing run for the same `concurrency_key`, job version, and queue, increments `coalesced_count`, and returns that queued run's ID. Active runs are never mutated, so at most one active run and one queued follower exist per coalesced key. When `run_id=` is also passed, it is only assigned if a new run is created; coalesced calls return the existing queued run's ID.
+- **Unified coalescing (`"keep_latest" | "keep_first" | Callable`):** `coalesce` accepts `"keep_latest"` (replace the trailing queued run's input), `"keep_first"` (keep the trailing queued run's input as-is), or a pure synchronous merge function `coalesce(queued_input, incoming_input) -> merged_input`. Incoming enqueues merge into the trailing `queued` coalescing run for the same `concurrency_key`, job version, and queue, increment `coalesced_count`, and return that queued run's ID. Active runs are never mutated, so at most one active run and one queued follower exist per coalesced key. When `run_id=` is also passed, it is only assigned if a new run is created; coalesced calls return the existing queued run's ID.
 - **Automatic promotion & crash recovery:** when the active run reaches any terminal state (`succeeded`, `failed`, or `cancelled`), Spater atomically promotes the oldest `queued` run on that `concurrency_key` to `running` in the same database transaction and publishes its broker task. If a producer or worker crashes between database commit and broker publish, `FlowQueue`'s worker reconciliation loop republishes the pending delivery automatically.
 - **Cancellation:** `queue.cancel(run_id)` on a `queued` run cancels it in place without disturbing the active run; cancelling the active run promotes and dispatches the next `queued` run for that key.
+- **Keyed child calls (`f.call` / `f.try_call`) and deadlock protection:** a parent workflow calling a child job declared with `concurrency_key` inherits its lane automatically (or can specify a literal `str`, a `Ref[str]`, or a named sync function plus `coalesce` inline):
+
+```python
+@Job.define("sync_and_verify")
+def SYNC_AND_VERIFY(f: Builder, batch: Ref[Batch]) -> Ref[Summary]:
+    # Inherits SYNC_WORKSPACE's concurrency_key and coalesce automatically:
+    result = f.call(SYNC_WORKSPACE, batch)
+    return f.step(summarize, result)
+```
+
+  Under `FlowQueue`, if the target key is already busy (or the child is running asynchronously), the parent durably parks without holding a worker slot or polling; when the keyed child reaches a terminal state, Spater immediately wakes every waiting parent with the child's typed result (or `Succeeded` / `Failed` for `f.try_call`). Keyed `f.call` shares the exact same serialization lane and coalescing rules as external `FlowQueue.enqueue(...)` calls, and also works in-process under direct `Runner.run(...)`. If a keyed root run attempts to `f.call` / `f.try_call` a child on its own active `concurrency_key`, Spater fails the node immediately with a deadlock error instead of waiting forever.
 
 ### Middleware, error hooks, and custom `StepExecutor`
 

@@ -42,7 +42,7 @@ from spater.errors import (
     TaskNotFoundError,
 )
 from spater.inspector import Inspector
-from spater.options import EnqueueOptions, TaskOptions
+from spater.options import CoalescePolicy, EnqueueOptions, TaskOptions
 from spater.scheduler import Scheduler
 from spater.task import Task
 from spater.worker import Worker
@@ -54,6 +54,7 @@ __all__ = [
     "AsynqError",
     "BrokerError",
     "Client",
+    "CoalescePolicy",
     "Context",
     "DeadlineExceeded",
     "DuplicateTaskError",

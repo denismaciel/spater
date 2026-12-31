@@ -7,7 +7,7 @@ from spater import _core
 if TYPE_CHECKING:
     from typing_extensions import Unpack
 
-    from spater.options import EnqueueOptions
+    from spater.options import RawEnqueueOptions
 
 
 class Client(_core.Client):
@@ -23,7 +23,7 @@ class Client(_core.Client):
     # at call time; wrapping it makes these lazy coroutines like any other
     # async API, so `asyncio.run(client.aenqueue(...))` and `create_task` work.
     async def aenqueue(
-        self, task_type: str, payload: bytes | None = None, **options: Unpack[EnqueueOptions]
+        self, task_type: str, payload: bytes | None = None, **options: Unpack[RawEnqueueOptions]
     ) -> _core.TaskInfo:
         """Asynchronously enqueue a task and return its ``TaskInfo``."""
         return await self._aenqueue(task_type, payload, **options)

@@ -5,8 +5,9 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Row;
 
-use super::{nonempty, today, ts, CancelOnDrop, PgRdb};
-use crate::base::{self, MessageOverrides, TaskMessage};
+use super::{execute_cached, nonempty, query_opt_cached, today, ts, CancelOnDrop, PgRdb};
+use crate::base::{self, MessageOverrides, TaskMessage, TaskState};
+use crate::client::{merge_coalesced_message, CoalescePolicy, TaskInfo};
 use crate::rdb::{decode, Error, Result};
 
 /// A new row for `pyasynq_tasks`.
@@ -50,7 +51,338 @@ const INSERT_UNIQUE_TASK: &str = "
         EXISTS (SELECT 1 FROM existing),
         EXISTS (SELECT 1 FROM inserted)";
 
+const INSERT_KEYED_TASK: &str = "
+    INSERT INTO pyasynq_tasks
+        (queue, id, state, msg, pending_since, concurrency_key, queued_at, coalescable, coalesced_count)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
+    ON CONFLICT (queue, id) DO NOTHING";
+
+const DONE_UNKEYED_SQL: &str = "
+    WITH t AS (
+        DELETE FROM pyasynq_tasks
+        WHERE queue = $1 AND id = $2 AND state = 'active' AND concurrency_key IS NULL
+        RETURNING unique_key
+    ), u AS (
+        DELETE FROM pyasynq_unique_locks l USING t
+        WHERE l.key = t.unique_key AND l.task_id = $2
+    )
+    SELECT pyasynq_count($1, $3, 1, 0) FROM t";
+
+const DONE_SQL: &str = "
+    WITH t AS (
+        DELETE FROM pyasynq_tasks
+        WHERE queue = $1 AND id = $2 AND state = 'active'
+        RETURNING unique_key
+    ), u AS (
+        DELETE FROM pyasynq_unique_locks l USING t
+        WHERE l.key = t.unique_key AND l.task_id = $2
+    )
+    SELECT pyasynq_count($1, $3, 1, 0) FROM t";
+
+const MARK_COMPLETE_UNKEYED_SQL: &str = "
+    WITH t AS (
+        UPDATE pyasynq_tasks
+        SET state = 'completed', msg = $3, lease_expires_at = NULL, expires_at = $4
+        WHERE queue = $1 AND id = $2 AND state = 'active' AND concurrency_key IS NULL
+        RETURNING unique_key
+    ), u AS (
+        DELETE FROM pyasynq_unique_locks l USING t
+        WHERE l.key = t.unique_key AND l.task_id = $2
+    )
+    SELECT pyasynq_count($1, $5, 1, 0) FROM t";
+
+const MARK_COMPLETE_SQL: &str = "
+    WITH t AS (
+        UPDATE pyasynq_tasks
+        SET state = 'completed', msg = $3, lease_expires_at = NULL, expires_at = $4
+        WHERE queue = $1 AND id = $2 AND state = 'active'
+        RETURNING unique_key
+    ), u AS (
+        DELETE FROM pyasynq_unique_locks l USING t
+        WHERE l.key = t.unique_key AND l.task_id = $2
+    )
+    SELECT pyasynq_count($1, $5, 1, 0) FROM t";
+
+const ARCHIVE_UNKEYED_SQL: &str = "
+    WITH t AS (
+        UPDATE pyasynq_tasks
+        SET state = 'archived', msg = $3, archived_at = $4, lease_expires_at = NULL
+        WHERE queue = $1 AND id = $2 AND state = 'active' AND concurrency_key IS NULL
+            AND ($6::timestamptz IS NULL OR lease_expires_at <= $6)
+        RETURNING 1
+    )
+    SELECT pyasynq_count($1, $5, 1, 1) FROM t";
+
+const ARCHIVE_SQL: &str = "
+    WITH t AS (
+        UPDATE pyasynq_tasks
+        SET state = 'archived', msg = $3, archived_at = $4, lease_expires_at = NULL
+        WHERE queue = $1 AND id = $2 AND state = 'active'
+            AND ($6::timestamptz IS NULL OR lease_expires_at <= $6)
+        RETURNING 1
+    )
+    SELECT pyasynq_count($1, $5, 1, 1) FROM t";
+
+pub(super) async fn lock_task_key(
+    tx: &deadpool_postgres::Transaction<'_>,
+    key: &str,
+) -> Result<()> {
+    execute_cached(
+        tx,
+        "SELECT pg_advisory_xact_lock(hashtextextended('spater_task_key:' || $1, 0))",
+        &[&key],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) fn now_micros() -> DateTime<Utc> {
+    let now = Utc::now();
+    DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now)
+}
+
+pub(super) async fn promote_next_keyed(
+    tx: &deadpool_postgres::Transaction<'_>,
+    key: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let has_owner = query_opt_cached(
+        tx,
+        "SELECT 1 FROM pyasynq_tasks
+         WHERE concurrency_key = $1 AND state IN ('pending', 'active', 'retry')
+         LIMIT 1",
+        &[&key],
+    )
+    .await?
+    .is_some();
+    if has_owner {
+        return Ok(false);
+    }
+    let promoted = execute_cached(
+        tx,
+        "WITH next_task AS (
+             SELECT queue, id FROM pyasynq_tasks
+             WHERE concurrency_key = $1 AND state = 'queued'
+             ORDER BY queued_at ASC, id ASC
+             LIMIT 1
+             FOR UPDATE
+         )
+         UPDATE pyasynq_tasks t
+         SET state = 'pending', pending_since = $2, coalescable = false
+         FROM next_task n
+         WHERE t.queue = n.queue AND t.id = n.id",
+        &[&key, &now],
+    )
+    .await?;
+    Ok(promoted > 0)
+}
+
 impl PgRdb {
+    pub(super) async fn task_concurrency_key(
+        &self,
+        qname: &str,
+        id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .query_opt_cached(
+                "SELECT concurrency_key FROM pyasynq_tasks WHERE queue = $1 AND id = $2",
+                &[&qname, &id],
+            )
+            .await?
+            .and_then(|r| r.get(0)))
+    }
+
+    pub async fn enqueue_keyed(
+        &self,
+        msg: &TaskMessage,
+        concurrency_key: &str,
+        coalesce: Option<CoalescePolicy>,
+    ) -> Result<TaskInfo> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        lock_task_key(&tx, concurrency_key).await?;
+
+        if query_opt_cached(
+            &tx,
+            "SELECT 1 FROM pyasynq_tasks WHERE queue = $1 AND id = $2",
+            &[&msg.queue, &msg.id],
+        )
+        .await?
+        .is_some()
+        {
+            return Err(Error::TaskIdConflict);
+        }
+
+        let has_owner = query_opt_cached(
+            &tx,
+            "SELECT 1 FROM pyasynq_tasks
+             WHERE concurrency_key = $1 AND state IN ('pending', 'active', 'retry')
+             LIMIT 1",
+            &[&concurrency_key],
+        )
+        .await?
+        .is_some();
+
+        let now = now_micros();
+        if !has_owner {
+            let encoded = base::encode_message(msg);
+            let inserted = execute_cached(
+                &tx,
+                INSERT_KEYED_TASK,
+                &[
+                    &msg.queue,
+                    &msg.id,
+                    &"pending",
+                    &encoded,
+                    &Some(now),
+                    &concurrency_key,
+                    &now,
+                    &false,
+                ],
+            )
+            .await?;
+            if inserted == 0 {
+                return Err(Error::TaskIdConflict);
+            }
+            tx.commit().await?;
+            return Ok(TaskInfo {
+                msg: msg.clone(),
+                state: TaskState::Pending,
+                next_process_at: Some(now),
+                result: None,
+                concurrency_key: Some(concurrency_key.to_string()),
+                coalesced_count: 0,
+            });
+        }
+
+        let tail = query_opt_cached(
+            &tx,
+            "SELECT queue, id, msg, queued_at, coalescable, coalesced_count
+             FROM pyasynq_tasks
+             WHERE concurrency_key = $1 AND state = 'queued'
+             ORDER BY queued_at DESC, id DESC
+             LIMIT 1
+             FOR UPDATE",
+            &[&concurrency_key],
+        )
+        .await?;
+
+        let coalescable = coalesce.is_some();
+        let mut floor_queued_at: Option<DateTime<Utc>> = None;
+        if let Some(row) = tail {
+            let tail_queue: String = row.get(0);
+            let tail_id: String = row.get(1);
+            let tail_bytes: &[u8] = row.get(2);
+            let tail_queued_at: Option<DateTime<Utc>> = row.get(3);
+            let tail_coalescable: bool = row.get(4);
+            let tail_coalesced: i32 = row.get(5);
+            floor_queued_at = tail_queued_at;
+
+            if let Some(policy) = coalesce {
+                let tail_msg = decode(tail_bytes)?;
+                if tail_coalescable && tail_queue == msg.queue && tail_msg.r#type == msg.r#type {
+                    let merged = merge_coalesced_message(&tail_msg, msg, policy);
+                    let encoded = base::encode_message(&merged);
+                    let new_count = tail_coalesced + 1;
+                    execute_cached(
+                        &tx,
+                        "UPDATE pyasynq_tasks
+                         SET msg = $3, coalesced_count = $4
+                         WHERE queue = $1 AND id = $2",
+                        &[&tail_queue, &tail_id, &encoded, &new_count],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(TaskInfo {
+                        msg: merged,
+                        state: TaskState::Queued,
+                        next_process_at: None,
+                        result: None,
+                        concurrency_key: Some(concurrency_key.to_string()),
+                        coalesced_count: new_count,
+                    });
+                }
+            }
+        }
+
+        let queued_at = match floor_queued_at {
+            Some(prev) if now <= prev => prev + chrono::Duration::microseconds(1),
+            _ => now,
+        };
+        let encoded = base::encode_message(msg);
+        let inserted = execute_cached(
+            &tx,
+            INSERT_KEYED_TASK,
+            &[
+                &msg.queue,
+                &msg.id,
+                &"queued",
+                &encoded,
+                &None::<DateTime<Utc>>,
+                &concurrency_key,
+                &queued_at,
+                &coalescable,
+            ],
+        )
+        .await?;
+        if inserted == 0 {
+            return Err(Error::TaskIdConflict);
+        }
+        tx.commit().await?;
+        Ok(TaskInfo {
+            msg: msg.clone(),
+            state: TaskState::Queued,
+            next_process_at: None,
+            result: None,
+            concurrency_key: Some(concurrency_key.to_string()),
+            coalesced_count: 0,
+        })
+    }
+
+    async fn finish_maybe_keyed(
+        &self,
+        qname: &str,
+        id: &str,
+        unkeyed_sql: &'static str,
+        keyed_sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        // Fast path: 1 round-trip for non-keyed tasks (`AND concurrency_key IS NULL`).
+        if self.query_opt_cached(unkeyed_sql, params).await?.is_some() {
+            return Ok(());
+        }
+        let mut expected_key = self.task_concurrency_key(qname, id).await?;
+        for _ in 0..4 {
+            let Some(key) = expected_key.clone() else {
+                return self.finish(unkeyed_sql, params).await;
+            };
+            let mut client = self.pool.get().await?;
+            let tx = client.transaction().await?;
+            lock_task_key(&tx, &key).await?;
+            let actual_key: Option<String> = query_opt_cached(
+                &tx,
+                "SELECT concurrency_key FROM pyasynq_tasks
+                 WHERE queue = $1 AND id = $2 AND state = 'active' FOR UPDATE",
+                &[&qname, &id],
+            )
+            .await?
+            .ok_or(Error::NotFound)?
+            .get(0);
+            if actual_key.as_deref() != Some(key.as_str()) {
+                drop(tx);
+                expected_key = actual_key;
+                continue;
+            }
+            if query_opt_cached(&tx, keyed_sql, params).await?.is_none() {
+                return Err(Error::NotFound);
+            }
+            promote_next_keyed(&tx, &key, now).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        Err(Error::NotFound)
+    }
     async fn insert(&self, t: NewTask<'_>, unique_ttl_secs: Option<i64>) -> Result<()> {
         let msg = t.msg;
         let unique = unique_ttl_secs.and(nonempty(&msg.unique_key));
@@ -255,17 +587,14 @@ impl PgRdb {
     }
 
     pub async fn done(&self, msg: &TaskMessage) -> Result<()> {
-        self.finish(
-            "WITH t AS (
-                 DELETE FROM pyasynq_tasks
-                 WHERE queue = $1 AND id = $2 AND state = 'active'
-                 RETURNING unique_key
-             ), u AS (
-                 DELETE FROM pyasynq_unique_locks l USING t
-                 WHERE l.key = t.unique_key AND l.task_id = $2
-             )
-             SELECT pyasynq_count($1, $3, 1, 0) FROM t",
-            &[&msg.queue, &msg.id, &today(Utc::now())],
+        let now = Utc::now();
+        self.finish_maybe_keyed(
+            &msg.queue,
+            &msg.id,
+            DONE_UNKEYED_SQL,
+            DONE_SQL,
+            &[&msg.queue, &msg.id, &today(now)],
+            now,
         )
         .await
     }
@@ -280,18 +609,13 @@ impl PgRdb {
             },
         );
         let expires_at = ts(now.timestamp() + msg.retention);
-        self.finish(
-            "WITH t AS (
-                 UPDATE pyasynq_tasks
-                 SET state = 'completed', msg = $3, lease_expires_at = NULL, expires_at = $4
-                 WHERE queue = $1 AND id = $2 AND state = 'active'
-                 RETURNING unique_key
-             ), u AS (
-                 DELETE FROM pyasynq_unique_locks l USING t
-                 WHERE l.key = t.unique_key AND l.task_id = $2
-             )
-             SELECT pyasynq_count($1, $5, 1, 0) FROM t",
+        self.finish_maybe_keyed(
+            &msg.queue,
+            &msg.id,
+            MARK_COMPLETE_UNKEYED_SQL,
+            MARK_COMPLETE_SQL,
             &[&msg.queue, &msg.id, &encoded, &expires_at, &today(now)],
+            now,
         )
         .await
     }
@@ -373,15 +697,11 @@ impl PgRdb {
                 ..Default::default()
             },
         );
-        self.finish(
-            "WITH t AS (
-                 UPDATE pyasynq_tasks
-                 SET state = 'archived', msg = $3, archived_at = $4, lease_expires_at = NULL
-                 WHERE queue = $1 AND id = $2 AND state = 'active'
-                     AND ($6::timestamptz IS NULL OR lease_expires_at <= $6)
-                 RETURNING 1
-             )
-             SELECT pyasynq_count($1, $5, 1, 1) FROM t",
+        self.finish_maybe_keyed(
+            &msg.queue,
+            &msg.id,
+            ARCHIVE_UNKEYED_SQL,
+            ARCHIVE_SQL,
             &[
                 &msg.queue,
                 &msg.id,
@@ -390,6 +710,7 @@ impl PgRdb {
                 &today(now),
                 &lease_cutoff,
             ],
+            now,
         )
         .await
     }

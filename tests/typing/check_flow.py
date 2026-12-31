@@ -101,12 +101,38 @@ def WITH_CATCH(f: Builder, day: Ref[Day]) -> Ref[Report | Fallback]:
     )
 
 
+def key_for_day(day: Day) -> str:
+    return f"day:{day.date}"
+
+
+def merge_days(queued: Day, incoming: Day) -> Day:
+    return Day(incoming.date or queued.date)
+
+
+@Job.define("keyed_nightly", concurrency_key=key_for_day, coalesce="keep_latest")
+def KEYED_NIGHTLY(f: Builder, day: Ref[Day]) -> Ref[Report]:
+    rows = f.step(extract, day)
+    return f.step(transform, day, rows)
+
+
 @Job.define("batch")
 def BATCH(f: Builder, day: Ref[Day]) -> Ref[list[Report]]:
     days = f.step(make_days, day)
     reports = f.map(NIGHTLY, days)
     assert_type(reports, Ref[list[Report]])
+    assert_type(f.call(KEYED_NIGHTLY, day, name="inherited_key"), Ref[Report])
+    assert_type(f.call(KEYED_NIGHTLY, day, name="barrier_call", coalesce=None), Ref[Report])
+    assert_type(f.call(KEYED_NIGHTLY, day, name="inline_override", concurrency_key=None), Ref[Report])
+    assert_type(
+        f.call(NIGHTLY, day, name="keyed_const", concurrency_key="day:fixed", coalesce="keep_latest"), Ref[Report]
+    )
+    assert_type(f.call(NIGHTLY, day, name="keyed_merge", concurrency_key="day:fixed", coalesce=merge_days), Ref[Report])
+    assert_type(f.call(NIGHTLY, day, name="keyed_fn", concurrency_key=key_for_day), Ref[Report])
     assert_type(f.try_call(NIGHTLY, day), Ref[Succeeded[Report] | Failed])
+    assert_type(
+        f.try_call(NIGHTLY, day, name="try_keyed", concurrency_key=key_for_day, coalesce=merge_days),
+        Ref[Succeeded[Report] | Failed],
+    )
     assert_type(f.try_call(PING), Ref[Succeeded[None] | Failed])
     assert_type(f.map_settled(NIGHTLY, days), Ref[list[Succeeded[Report] | Failed]])
     return reports
@@ -133,6 +159,11 @@ async def check_execution(runner: Runner, queue: FlowQueue, app: Asynq) -> None:
 
     await runner.run(NIGHTLY, "wrong")  # type: ignore[misc]
     await queue.enqueue(NIGHTLY, Day("2026-11-24"), run_id="day-1", on_duplicate="use_existing")
+    await queue.enqueue(KEYED_NIGHTLY, Day("2026-11-24"))
+    await queue.enqueue(KEYED_NIGHTLY, Day("2026-11-24"), coalesce=None)
+    await queue.enqueue(KEYED_NIGHTLY, Day("2026-11-24"), concurrency_key=None)
+    await queue.enqueue(NIGHTLY, Day("2026-11-24"), concurrency_key="day:1", coalesce="keep_latest")
+    await queue.enqueue(NIGHTLY, Day("2026-11-24"), concurrency_key="day:1", coalesce="keep_first")
     await queue.enqueue(
         NIGHTLY,
         Day("2026-11-24"),

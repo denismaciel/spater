@@ -7,7 +7,7 @@ use chrono_tz::Tz;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use super::client::{enqueue_options, PyTaskInfo};
+use super::client::{enqueue_options, parse_coalesce, PyTaskInfo};
 use super::{future_rdb, positive_secs_f64, resolve_rdb, PyBackend, Secs};
 use spater::scheduler::{PostEnqueue, Scheduler};
 
@@ -74,6 +74,7 @@ impl PyScheduler {
         cronspec, task_type, payload = None, *, queue = None, max_retry = None,
         task_id = None, timeout = None, deadline = None, unique = None,
         retention = None, group = None, headers = None,
+        concurrency_key = None, coalesce = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register(
@@ -90,10 +91,24 @@ impl PyScheduler {
         retention: Option<Secs>,
         group: Option<String>,
         headers: Option<HashMap<String, String>>,
+        concurrency_key: Option<String>,
+        coalesce: Option<&str>,
     ) -> PyResult<String> {
+        let policy = parse_coalesce(coalesce)?;
         let opts = enqueue_options(
-            queue, max_retry, task_id, timeout, deadline, unique, None, None, retention, group,
+            queue,
+            max_retry,
+            task_id,
+            timeout,
+            deadline,
+            unique,
+            None,
+            None,
+            retention,
+            group,
             headers,
+            concurrency_key,
+            policy,
         )?;
         self.inner
             .register(cronspec, task_type, payload.unwrap_or_default(), opts)

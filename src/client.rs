@@ -20,6 +20,35 @@ pub enum Error {
     Rdb(#[from] rdb::Error),
 }
 
+/// Declarative payload merge policy for coalescing queued keyed tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoalescePolicy {
+    /// Replace the trailing queued task's payload and options with the incoming task.
+    KeepLatest,
+    /// Preserve the trailing queued task's payload unchanged while incrementing `coalesced_count`.
+    KeepFirst,
+}
+
+pub(crate) fn merge_coalesced_message(
+    tail: &TaskMessage,
+    incoming: &TaskMessage,
+    policy: CoalescePolicy,
+) -> TaskMessage {
+    let mut merged = tail.clone();
+    match policy {
+        CoalescePolicy::KeepFirst => merged,
+        CoalescePolicy::KeepLatest => {
+            merged.payload = incoming.payload.clone();
+            merged.headers = incoming.headers.clone();
+            merged.retry = incoming.retry;
+            merged.timeout = incoming.timeout;
+            merged.deadline = incoming.deadline;
+            merged.retention = incoming.retention;
+            merged
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct EnqueueOptions {
     pub queue: Option<String>,
@@ -32,6 +61,8 @@ pub struct EnqueueOptions {
     pub retention: Option<Duration>,
     pub group: Option<String>,
     pub headers: HashMap<String, String>,
+    pub concurrency_key: Option<String>,
+    pub coalesce: Option<CoalescePolicy>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +71,8 @@ pub struct TaskInfo {
     pub state: TaskState,
     pub next_process_at: Option<DateTime<Utc>>,
     pub result: Option<Vec<u8>>,
+    pub concurrency_key: Option<String>,
+    pub coalesced_count: i32,
 }
 
 fn invalid(msg: &str) -> Error {
@@ -86,6 +119,25 @@ fn validate_and_timing(task_type: &str, opts: &EnqueueOptions) -> Result<Validat
     }
     if matches!(opts.unique_ttl, Some(ttl) if ttl < Duration::from_secs(1)) {
         return Err(invalid("unique TTL cannot be less than 1s"));
+    }
+    if matches!(&opts.concurrency_key, Some(k) if k.trim().is_empty()) {
+        return Err(invalid("concurrency_key must be a non-empty string"));
+    }
+    if opts.coalesce.is_some() && opts.concurrency_key.is_none() {
+        return Err(invalid("coalesce requires concurrency_key"));
+    }
+    if opts.concurrency_key.is_some() {
+        if opts.group.is_some() {
+            return Err(invalid("concurrency_key cannot be combined with group"));
+        }
+        if opts.unique_ttl.is_some() {
+            return Err(invalid("concurrency_key cannot be combined with unique"));
+        }
+        if opts.process_at.is_some() {
+            return Err(invalid(
+                "concurrency_key cannot be combined with process_at or process_in",
+            ));
+        }
     }
 
     let mut timeout = opts.timeout.filter(|d| !d.is_zero());
@@ -184,7 +236,15 @@ async fn dispatch_enqueue(
     unique_ttl: Option<Duration>,
     process_at: Option<DateTime<Utc>>,
     has_group: bool,
+    concurrency_key: Option<String>,
+    coalesce: Option<CoalescePolicy>,
 ) -> Result<TaskInfo, Error> {
+    if let Some(key) = concurrency_key {
+        return Ok(rdb.enqueue_keyed(&msg, &key, coalesce).await?);
+    }
+    if coalesce.is_some() {
+        return Err(invalid("coalesce requires concurrency_key"));
+    }
     let now = Utc::now();
     let unique_ttl = unique_ttl.map(ceil_secs);
 
@@ -204,6 +264,8 @@ async fn dispatch_enqueue(
                 state: TaskState::Scheduled,
                 next_process_at: Some(process_at),
                 result: None,
+                concurrency_key: None,
+                coalesced_count: 0,
             })
         }
         None if has_group => {
@@ -213,6 +275,8 @@ async fn dispatch_enqueue(
                 state: TaskState::Aggregating,
                 next_process_at: None,
                 result: None,
+                concurrency_key: None,
+                coalesced_count: 0,
             })
         }
         None => {
@@ -226,6 +290,8 @@ async fn dispatch_enqueue(
                 state: TaskState::Pending,
                 next_process_at: Some(now),
                 result: None,
+                concurrency_key: None,
+                coalesced_count: 0,
             })
         }
     }
@@ -244,6 +310,8 @@ pub async fn enqueue(
         opts.unique_ttl,
         opts.process_at,
         opts.group.is_some(),
+        opts.concurrency_key.clone(),
+        opts.coalesce,
     )
     .await
 }
@@ -257,8 +325,19 @@ pub async fn enqueue_owned(
     let unique_ttl = opts.unique_ttl;
     let process_at = opts.process_at;
     let has_group = opts.group.is_some();
+    let concurrency_key = opts.concurrency_key.clone();
+    let coalesce = opts.coalesce;
     let msg = build_message_owned(task_type, payload, opts)?;
-    dispatch_enqueue(rdb, msg, unique_ttl, process_at, has_group).await
+    dispatch_enqueue(
+        rdb,
+        msg,
+        unique_ttl,
+        process_at,
+        has_group,
+        concurrency_key,
+        coalesce,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -328,5 +407,48 @@ mod tests {
         let owned = build_message_owned("email:send".into(), Some(b"hi".to_vec()), opts).unwrap();
         assert_eq!(borrowed, owned);
         assert_eq!(owned.timeout, 2);
+    }
+
+    #[test]
+    fn keyed_options_validation_and_coalesce_merge() {
+        let blank_key = EnqueueOptions {
+            concurrency_key: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(build_message("t", None, &blank_key).is_err());
+
+        let coalesce_without_key = EnqueueOptions {
+            coalesce: Some(CoalescePolicy::KeepLatest),
+            ..Default::default()
+        };
+        assert!(build_message("t", None, &coalesce_without_key).is_err());
+
+        let key_with_group = EnqueueOptions {
+            concurrency_key: Some("k".into()),
+            group: Some("g".into()),
+            ..Default::default()
+        };
+        assert!(build_message("t", None, &key_with_group).is_err());
+
+        let key_with_unique = EnqueueOptions {
+            concurrency_key: Some("k".into()),
+            unique_ttl: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        assert!(build_message("t", None, &key_with_unique).is_err());
+
+        let key_with_schedule = EnqueueOptions {
+            concurrency_key: Some("k".into()),
+            process_at: Some(DateTime::from_timestamp(2_000_000_000, 0).unwrap()),
+            ..Default::default()
+        };
+        assert!(build_message("t", None, &key_with_schedule).is_err());
+
+        let existing = build_message("t", Some(b"old"), &EnqueueOptions::default()).unwrap();
+        let incoming = build_message("t", Some(b"new"), &EnqueueOptions::default()).unwrap();
+        let kept_first = merge_coalesced_message(&existing, &incoming, CoalescePolicy::KeepFirst);
+        assert_eq!(kept_first.payload, b"old");
+        let kept_latest = merge_coalesced_message(&existing, &incoming, CoalescePolicy::KeepLatest);
+        assert_eq!(kept_latest.payload, b"new");
     }
 }

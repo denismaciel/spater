@@ -304,3 +304,38 @@ async def test_ops_lists_inspects_cancels_and_reruns_keyed_queued_runs(ops_url):
         assert rerun_detail["run"]["rerun_of"] == r1
     finally:
         await ops.aclose()
+
+
+async def test_ops_launch_inherits_declarative_concurrency_key_and_rerun_does_not_coalesce(ops_url):
+    from spater.flow import Job
+
+    def echo_req(req: Request) -> int:
+        return len(req.values)
+
+    def req_key(req: Request) -> str:
+        return f"declared:{req.mode}"
+
+    def merge_requests(existing: Request, incoming: Request) -> Request:
+        return Request(values=[*existing.values, *incoming.values], mode=incoming.mode)
+
+    @Job.define("declared_ops_job", concurrency_key=req_key, coalesce=merge_requests)
+    def DECLARED_OPS_JOB(f: Builder, req: Ref[Request]) -> Ref[int]:
+        return f.step(echo_req, req)
+
+    ops = Operations(ops_url, [DECLARED_OPS_JOB], with_worker=False)
+    try:
+        r1 = (await ops.launch("declared_ops_job", {"values": [1], "mode": "ok"}))["run_id"]
+        r2 = (await ops.launch("declared_ops_job", {"values": [2], "mode": "ok"}))["run_id"]
+        r3 = (await ops.launch("declared_ops_job", {"values": [3], "mode": "ok"}))["run_id"]
+        assert r2 == r3
+        assert (await ops.run(r1))["run"]["concurrency_key"] == "declared:ok"
+        assert (await ops.run(r2))["run"]["coalesced_count"] == 1
+
+        # Manual rerun stays on the same lane without silently coalescing into r2.
+        rerun_id = (await ops.rerun(r1))["run_id"]
+        assert rerun_id not in (r1, r2)
+        rerun_detail = await ops.run(rerun_id)
+        assert rerun_detail["run"]["concurrency_key"] == "declared:ok"
+        assert rerun_detail["run"]["rerun_of"] == r1
+    finally:
+        await ops.aclose()

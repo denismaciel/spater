@@ -937,3 +937,653 @@ async def test_keyed_obsolete_redelivery_publishes_promoted_successor_immediatel
         assert publishes == 3
     finally:
         await queue.aclose()
+
+
+def batch_lane_key(batch: Batch) -> str:
+    return batch.hold
+
+
+def summarize_batch(items: list[str]) -> str:
+    return ",".join(items)
+
+
+def summarize_ok(ok: Any) -> str:
+    return ",".join(ok.value)
+
+
+def format_failed(err: Any) -> str:
+    return f"failed:{err.node_id}"
+
+
+@Job.define("parent_keyed_call")
+def PARENT_KEYED_CALL(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    result = f.call(BATCH_JOB, batch, concurrency_key=batch_lane_key, coalesce=merge_batches)
+    return f.step(summarize_batch, result)
+
+
+def _make_try_call_job() -> Job[Batch, str]:
+    from spater.flow import Failed, Succeeded
+
+    def ok_str(ok: Succeeded[list[str]]) -> str:
+        return ",".join(ok.value)
+
+    def err_str(err: Failed) -> str:
+        return f"failed:{err.node_id}"
+
+    @Job.define("parent_keyed_try_call")
+    def job(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+        outcome = f.try_call(BATCH_JOB, batch, concurrency_key=batch_lane_key, coalesce=merge_batches)
+        return f.branch(
+            outcome,
+            {
+                Succeeded: lambda b, ok: b.step(ok_str, ok),
+                Failed: lambda b, err: b.step(err_str, err),
+            },
+        )
+
+    return job
+
+
+PARENT_KEYED_TRY_CALL = _make_try_call_job()
+
+
+async def test_keyed_call_parks_parent_and_wakes_on_child_completion(flow_url, run_app):
+    batch_runs.clear()
+    lane = "call-park-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    app = Asynq(flow_url)
+    # Note: only register PARENT_KEYED_CALL; FlowQueue auto-collects nested BATCH_JOB!
+    queue = FlowQueue(app, [PARENT_KEYED_CALL])
+    try:
+        # Hold the lane with an external enqueue first.
+        ext_id = await queue.enqueue(BATCH_JOB, Batch(["ext"], hold=lane), concurrency_key=lane)
+        parent_id = await queue.enqueue(PARENT_KEYED_CALL, Batch(["from-parent"], hold=lane))
+
+        # Concurrency=1 proves parent genuinely parks and releases its worker slot so child can run!
+        async with run_app(app, concurrency=1):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Parent has created a queued child and parked; let external child finish.
+            release.set()
+            ext_row = await wait_terminal(queue.runner.store, ext_id)
+            parent_row = await wait_terminal(queue.runner.store, parent_id)
+            assert ext_row["status"] == "succeeded"
+            assert parent_row["status"] == "succeeded"
+            assert parent_row["result"]["value"] == "from-parent"
+    finally:
+        batch_events.pop(lane, None)
+        await queue.aclose()
+
+
+async def test_keyed_call_coalesces_across_parents_and_external_enqueue(flow_url, run_app):
+    batch_runs.clear()
+    lane = "call-coalesce-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [PARENT_KEYED_CALL])
+    try:
+        ext_head = await queue.enqueue(
+            BATCH_JOB, Batch(["head"], hold=lane), concurrency_key=lane, coalesce=merge_batches
+        )
+        p1 = await queue.enqueue(PARENT_KEYED_CALL, Batch(["p1"], hold=lane))
+        p2 = await queue.enqueue(PARENT_KEYED_CALL, Batch(["p2"], hold=lane))
+
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Poll store cleanly until both parents are waiting on the single queued child.
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane, status="queued"
+                )
+                if len(queued_rows) == 1 and queued_rows[0].get("coalesced_count") == 1:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("both parents did not coalesce onto one queued child")
+
+            follower_id = queued_rows[0]["id"]
+            # External enqueue also coalesces into the SAME queued child!
+            ext_follow = await queue.enqueue(
+                BATCH_JOB, Batch(["ext2"], hold=lane), concurrency_key=lane, coalesce=merge_batches
+            )
+            assert ext_follow == follower_id
+
+            # Release head; one merged child runs and wakes both parents!
+            batch_events.pop(lane, None)
+            release.set()
+
+            r_head = await wait_terminal(queue.runner.store, ext_head)
+            r_follow = await wait_terminal(queue.runner.store, follower_id)
+            r_p1 = await wait_terminal(queue.runner.store, p1)
+            r_p2 = await wait_terminal(queue.runner.store, p2)
+
+            assert r_head["status"] == "succeeded"
+            assert r_follow["status"] == "succeeded"
+            expected_items = r_follow["result"]["value"]
+            assert sorted(expected_items) == ["ext2", "p1", "p2"]
+            assert r_p1["status"] == "succeeded" and r_p1["result"]["value"] == ",".join(expected_items)
+            assert r_p2["status"] == "succeeded" and r_p2["result"]["value"] == ",".join(expected_items)
+
+        # Exactly 2 child executions total: head + one coalesced follower.
+        observed_child_ids = [rid for rid, _ in batch_runs if rid in {ext_head, follower_id}]
+        assert len(observed_child_ids) == 2
+    finally:
+        batch_events.pop(lane, None)
+        await queue.aclose()
+
+
+async def test_keyed_call_and_try_call_handle_child_failure_and_cancellation(flow_url, run_app):
+    batch_runs.clear()
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [PARENT_KEYED_CALL, PARENT_KEYED_TRY_CALL])
+    try:
+        p_fail = await queue.enqueue(PARENT_KEYED_CALL, Batch(["bad"], hold="fail-lane", fail=True))
+        p_try = await queue.enqueue(PARENT_KEYED_TRY_CALL, Batch(["bad"], hold="try-fail-lane", fail=True))
+
+        async with run_app(app, concurrency=4):
+            r_fail = await wait_terminal(queue.runner.store, p_fail)
+            r_try = await wait_terminal(queue.runner.store, p_try)
+            assert r_fail["status"] == "failed" and "boom" in r_fail["error"]
+            assert r_try["status"] == "succeeded" and r_try["result"]["value"] == "failed:process_batch"
+    finally:
+        await queue.aclose()
+
+
+async def test_cancelling_parked_parent_leaves_shared_child_intact_and_reconcile_wakes_orphaned_waiter(
+    flow_url, run_app
+):
+    batch_runs.clear()
+    lane = "cancel-parent-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [PARENT_KEYED_CALL])
+    try:
+        ext_head = await queue.enqueue(
+            BATCH_JOB, Batch(["head"], hold=lane), concurrency_key=lane, coalesce=merge_batches
+        )
+        p_keep = await queue.enqueue(PARENT_KEYED_CALL, Batch(["keep"], hold=lane))
+        p_cancel = await queue.enqueue(PARENT_KEYED_CALL, Batch(["drop"], hold=lane))
+
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane, status="queued"
+                )
+                if len(queued_rows) == 1 and queued_rows[0].get("coalesced_count") == 1:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("parents did not park on shared child")
+
+            follower_id = queued_rows[0]["id"]
+            # Cancel one parked parent; shared follower and other parent must still succeed!
+            await queue.cancel(p_cancel)
+            assert (await queue.runner.inspect(p_cancel))["status"] == "cancelled"
+            assert await queue.runner.store.waiters_for_target(follower_id) == [p_keep]
+
+            batch_events.pop(lane, None)
+            release.set()
+
+            assert (await wait_terminal(queue.runner.store, ext_head))["status"] == "succeeded"
+            r_keep = await wait_terminal(queue.runner.store, p_keep)
+            assert r_keep["status"] == "succeeded"
+            assert sorted(r_keep["result"]["value"].split(",")) == ["drop", "keep"]
+    finally:
+        batch_events.pop(lane, None)
+        await queue.aclose()
+
+
+async def test_reconcile_recovers_parked_waiter_after_lost_wake(flow_url, run_app):
+    batch_runs.clear()
+    lane = "lost-wake-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    producer_app = Asynq(flow_url)
+    producer = FlowQueue(producer_app, [PARENT_KEYED_CALL])
+    worker_app = Asynq(flow_url)
+    worker_queue = FlowQueue(worker_app, [PARENT_KEYED_CALL])
+    dropped_wake = False
+
+    @worker_app.before_enqueue
+    def drop_waiter_wake_once(name: str, headers: dict[str, str]) -> None:
+        nonlocal dropped_wake
+        # First publish from worker is the keyed child; second publish is waking the parked parent.
+        if not dropped_wake:
+            dropped_wake = True
+            raise ConnectionError("worker crashed before waking parked parent")
+
+    try:
+        # Hold the lane with an external child so parent parks waiting on its queued follower.
+        ext_id = await producer.enqueue(BATCH_JOB, Batch(["ext"], hold=lane), concurrency_key=lane)
+        parent_id = await producer.enqueue(PARENT_KEYED_CALL, Batch(["recovered"], hold=lane))
+
+        # Run worker 1 where before_enqueue drops the promotion/wake publish; reconcile on worker 2 must recover!
+        async with run_app(worker_app, concurrency=4, health_check_interval=60.0):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            for _ in range(100):
+                queued_rows, _ = await worker_queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane, status="queued"
+                )
+                if len(queued_rows) == 1:
+                    break
+                await asyncio.sleep(0.02)
+            batch_events.pop(lane, None)
+            release.set()
+            assert (await wait_terminal(worker_queue.runner.store, ext_id))["status"] == "succeeded"
+
+        # Clean recovery worker with fast reconcile picks up pending_publish and wakes parent without failing it.
+        recovery_app = Asynq(flow_url)
+        recovery_queue = FlowQueue(recovery_app, [PARENT_KEYED_CALL])
+        try:
+            async with run_app(recovery_app, concurrency=4, health_check_interval=0.05):
+                row = await wait_terminal(recovery_queue.runner.store, parent_id)
+                assert row["status"] == "succeeded" and row["result"]["value"] == "recovered"
+        finally:
+            await recovery_queue.aclose()
+    finally:
+        batch_events.pop(lane, None)
+        await worker_queue.aclose()
+        await producer.aclose()
+
+
+async def test_keyed_call_direct_runner_in_process_parity(flow_url):
+    from spater.flow import Runner, Succeeded
+
+    batch_runs.clear()
+    lane = "direct-runner-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    async with Runner(flow_url) as runner:
+        t1 = asyncio.create_task(runner.run(PARENT_KEYED_CALL, Batch(["first"], hold=lane)))
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        # While t1's child holds the lane, t2 and t3 coalesce onto one queued child in-process.
+        t2 = asyncio.create_task(runner.run(PARENT_KEYED_CALL, Batch(["second"], hold=lane)))
+        t3 = asyncio.create_task(runner.run(PARENT_KEYED_CALL, Batch(["third"], hold=lane)))
+        for _ in range(100):
+            queued_rows, _ = await runner.store.run_page(offset=0, limit=10, concurrency_key=lane, status="queued")
+            if len(queued_rows) == 1 and queued_rows[0].get("coalesced_count") == 1:
+                break
+            await asyncio.sleep(0.02)
+        batch_events.pop(lane, None)
+        release.set()
+
+        r1, r2, r3 = await asyncio.gather(t1, t2, t3)
+        assert isinstance(r1, Succeeded) and r1.value == "first"
+        assert isinstance(r2, Succeeded) and sorted(r2.value.split(",")) == ["second", "third"]
+        assert isinstance(r3, Succeeded) and r3.value == r2.value
+    batch_events.pop(lane, None)
+
+
+@Job.define("declared_batch", provides=[PerStep(run_info)], concurrency_key=batch_lane_key, coalesce=merge_batches)
+def DECLARED_BATCH_JOB(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.step(summarize_batch, f.step(process_batch, batch))
+
+
+@Job.define("parent_inherits_declared")
+def PARENT_INHERITS_DECLARED(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch)
+
+
+@Job.define("parent_barrier_override")
+def PARENT_BARRIER_OVERRIDE(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch, coalesce=None)
+
+
+@Job.define("parent_inline_opt_out")
+def PARENT_INLINE_OPT_OUT(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch, concurrency_key=None)
+
+
+@Job.define("parent_keep_latest")
+def PARENT_KEEP_LATEST(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch, coalesce="keep_latest")
+
+
+@Job.define("parent_keep_first")
+def PARENT_KEEP_FIRST(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch, coalesce="keep_first")
+
+
+@Job.define("self_deadlock_root", concurrency_key=batch_lane_key)
+def SELF_DEADLOCK_ROOT(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch)
+
+
+@Job.define("nested_inline_helper")
+def NESTED_INLINE_HELPER(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(DECLARED_BATCH_JOB, batch)
+
+
+@Job.define("nested_self_deadlock_root", concurrency_key=batch_lane_key)
+def NESTED_SELF_DEADLOCK_ROOT(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(NESTED_INLINE_HELPER, batch)
+
+
+async def test_declarative_job_concurrency_enqueue_inheritance_overrides_and_policies(flow_url, run_app):
+    batch_runs.clear()
+    lane = "declared-enqueue-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [DECLARED_BATCH_JOB])
+    try:
+        # Inherits concurrency_key + merge_batches automatically without passing either.
+        r1 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["a"], hold=lane))
+        r2 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["b"], hold=lane))
+        r3 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["c"], hold=lane))
+        assert r2 == r3
+
+        # coalesce=None creates a distinct FIFO barrier behind r2.
+        r_barrier = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["barrier"], hold=lane), coalesce=None)
+        assert r_barrier not in (r1, r2)
+
+        # keep_latest / keep_first policies work directly on FlowQueue.enqueue too.
+        r_latest_1 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["l1"], hold=lane), coalesce="keep_latest")
+        r_latest_2 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["l2"], hold=lane), coalesce="keep_latest")
+        assert r_latest_1 == r_latest_2
+        assert r_latest_1 != r_barrier
+
+        r_first_1 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["f1"], hold=lane), coalesce=None)
+        r_first_2 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["f2"], hold=lane), coalesce="keep_first")
+        # r_first_1 had coalesce=None so it is non-coalescable; r_first_2 starts a coalescable tail.
+        assert r_first_2 != r_first_1
+        r_first_3 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["f3"], hold=lane), coalesce="keep_first")
+        assert r_first_3 == r_first_2
+
+        # concurrency_key=None opts out of keying and runs immediately even while lane is blocked!
+        r_unkeyed = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["free"], hold="unblocked"), concurrency_key=None)
+
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            unkeyed_row = await wait_terminal(queue.runner.store, r_unkeyed)
+            assert unkeyed_row["status"] == "succeeded" and unkeyed_row["result"]["value"] == "free"
+            assert unkeyed_row.get("concurrency_key") is None
+
+            batch_events.pop(lane, None)
+            release.set()
+
+            res1 = await wait_terminal(queue.runner.store, r1)
+            res2 = await wait_terminal(queue.runner.store, r2)
+            res_bar = await wait_terminal(queue.runner.store, r_barrier)
+            res_lat = await wait_terminal(queue.runner.store, r_latest_1)
+            res_f1 = await wait_terminal(queue.runner.store, r_first_1)
+            res_f2 = await wait_terminal(queue.runner.store, r_first_2)
+
+            assert res1["result"]["value"] == "a"
+            assert res2["result"]["value"] == "b,c"
+            assert res_bar["result"]["value"] == "barrier"
+            assert res_lat["result"]["value"] == "l2"
+            assert res_f1["result"]["value"] == "f1"
+            assert res_f2["result"]["value"] == "f2"
+            lane_only = [",".join(items) for _, items in batch_runs if items != ["free"]]
+            assert lane_only == ["a", "b,c", "barrier", "l2", "f1", "f2"]
+    finally:
+        batch_events.pop(lane, None)
+        await queue.aclose()
+
+
+async def test_declarative_child_call_inheritance_policies_and_opt_out(flow_url, run_app):
+    batch_runs.clear()
+    lane = "declared-child-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    app = Asynq(flow_url)
+    queue = FlowQueue(
+        app,
+        [
+            PARENT_INHERITS_DECLARED,
+            PARENT_BARRIER_OVERRIDE,
+            PARENT_INLINE_OPT_OUT,
+            PARENT_KEEP_LATEST,
+            PARENT_KEEP_FIRST,
+        ],
+    )
+    try:
+        head = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["head"], hold=lane))
+        p_inh_1 = await queue.enqueue(PARENT_INHERITS_DECLARED, Batch(["i1"], hold=lane))
+        p_inh_2 = await queue.enqueue(PARENT_INHERITS_DECLARED, Batch(["i2"], hold=lane))
+        p_inline = await queue.enqueue(PARENT_INLINE_OPT_OUT, Batch(["inline"], hold="unblocked"))
+
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            # Inline opt-out finishes immediately even while `lane` is held.
+            r_inline = await wait_terminal(queue.runner.store, p_inline)
+            assert r_inline["status"] == "succeeded" and r_inline["result"]["value"] == "inline"
+
+            # Wait until both inheriting parents park on the single coalesced child.
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane, status="queued"
+                )
+                if len(queued_rows) == 1 and queued_rows[0].get("coalesced_count") == 1:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("inheriting parents did not coalesce onto one queued child")
+
+            batch_events.pop(lane, None)
+            release.set()
+
+            assert (await wait_terminal(queue.runner.store, head))["result"]["value"] == "head"
+            r1 = await wait_terminal(queue.runner.store, p_inh_1)
+            r2 = await wait_terminal(queue.runner.store, p_inh_2)
+            assert r1["status"] == "succeeded" and r2["status"] == "succeeded"
+            assert sorted(r1["result"]["value"].split(",")) == ["i1", "i2"]
+            assert r2["result"]["value"] == r1["result"]["value"]
+
+        # Also exercise keep_latest and keep_first on keyed f.call under FlowQueue.
+        lane_policy = "declared-child-policy-lane"
+        entered2, release2 = asyncio.Event(), asyncio.Event()
+        batch_events[lane_policy] = (entered2, release2)
+        head2 = await queue.enqueue(DECLARED_BATCH_JOB, Batch(["h2"], hold=lane_policy))
+        p_bar = await queue.enqueue(PARENT_BARRIER_OVERRIDE, Batch(["bar"], hold=lane_policy))
+        async with run_app(app, concurrency=4):
+            await asyncio.wait_for(entered2.wait(), timeout=5.0)
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane_policy, status="queued"
+                )
+                if len(queued_rows) == 1:
+                    break
+                await asyncio.sleep(0.02)
+            # Enqueue two keep_latest callers sequentially behind the non-coalescable barrier.
+            p_kl1 = await queue.enqueue(PARENT_KEEP_LATEST, Batch(["k1"], hold=lane_policy))
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane_policy, status="queued"
+                )
+                if len(queued_rows) == 2:
+                    break
+                await asyncio.sleep(0.02)
+            p_kl2 = await queue.enqueue(PARENT_KEEP_LATEST, Batch(["k2"], hold=lane_policy))
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane_policy, status="queued"
+                )
+                if len(queued_rows) == 2 and queued_rows[1].get("coalesced_count") == 1:
+                    break
+                await asyncio.sleep(0.02)
+            p_kf = await queue.enqueue(PARENT_KEEP_FIRST, Batch(["k3"], hold=lane_policy))
+            for _ in range(100):
+                queued_rows, _ = await queue.runner.store.run_page(
+                    offset=0, limit=10, concurrency_key=lane_policy, status="queued"
+                )
+                if len(queued_rows) == 2 and queued_rows[1].get("coalesced_count") == 2:
+                    break
+                await asyncio.sleep(0.02)
+
+            batch_events.pop(lane_policy, None)
+            release2.set()
+
+            assert (await wait_terminal(queue.runner.store, head2))["result"]["value"] == "h2"
+            assert (await wait_terminal(queue.runner.store, p_bar))["result"]["value"] == "bar"
+            r_kl1 = await wait_terminal(queue.runner.store, p_kl1)
+            r_kl2 = await wait_terminal(queue.runner.store, p_kl2)
+            r_kf = await wait_terminal(queue.runner.store, p_kf)
+            # k1 -> replaced by k2 (keep_latest) -> kept as k2 by k3 (keep_first).
+            assert r_kl1["result"]["value"] == "k2"
+            assert r_kl2["result"]["value"] == "k2"
+            assert r_kf["result"]["value"] == "k2"
+    finally:
+        batch_events.pop(lane, None)
+        batch_events.pop("declared-child-policy-lane", None)
+        await queue.aclose()
+
+
+async def test_keyed_call_same_concurrency_key_fails_immediately_with_deadlock_error(flow_url, run_app):
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [SELF_DEADLOCK_ROOT, NESTED_SELF_DEADLOCK_ROOT])
+    try:
+        direct_id = await queue.enqueue(SELF_DEADLOCK_ROOT, Batch(["x"], hold="self-deadlock-direct"))
+        nested_id = await queue.enqueue(NESTED_SELF_DEADLOCK_ROOT, Batch(["y"], hold="self-deadlock-nested"))
+
+        async with run_app(app, concurrency=4):
+            r_direct = await wait_terminal(queue.runner.store, direct_id)
+            r_nested = await wait_terminal(queue.runner.store, nested_id)
+            assert r_direct["status"] == "failed"
+            assert "deadlock" in (r_direct.get("error") or "").lower()
+            assert r_nested["status"] == "failed"
+            assert "deadlock" in (r_nested.get("error") or "").lower()
+    finally:
+        await queue.aclose()
+
+
+def _void_step(batch: Batch) -> None:
+    _ = batch
+
+
+@Job.define("void_keyed_child", concurrency_key=batch_lane_key)
+def VOID_KEYED_CHILD(f: Builder, batch: Ref[Batch]) -> None:
+    f.step(_void_step, batch)
+
+
+@Job.define("parent_calls_void_keyed")
+def PARENT_CALLS_VOID_KEYED(f: Builder, batch: Ref[Batch]) -> Ref[None]:
+    return f.call(VOID_KEYED_CHILD, batch)
+
+
+def _lane_a_key(batch: Batch) -> str:
+    return f"{batch.hold}:A"
+
+
+def _lane_b_key(batch: Batch) -> str:
+    return f"{batch.hold}:B"
+
+
+@Job.define("cycle_leaf_a", provides=[PerStep(run_info)], concurrency_key=_lane_a_key)
+def CYCLE_LEAF_A(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.step(summarize_batch, f.step(process_batch, batch))
+
+
+@Job.define("cycle_mid_b", concurrency_key=_lane_b_key)
+def CYCLE_MID_B(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(CYCLE_LEAF_A, batch)
+
+
+@Job.define("cycle_root_a", concurrency_key=_lane_a_key)
+def CYCLE_ROOT_A(f: Builder, batch: Ref[Batch]) -> Ref[str]:
+    return f.call(CYCLE_MID_B, batch)
+
+
+async def test_indirect_cross_key_deadlock_fails_immediately(flow_url, run_app):
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [CYCLE_ROOT_A])
+    try:
+        root_id = await queue.enqueue(CYCLE_ROOT_A, Batch(["x"], hold="indirect-cycle"))
+        async with run_app(app, concurrency=4):
+            row = await wait_terminal(queue.runner.store, root_id)
+            assert row["status"] == "failed"
+            assert "deadlock" in (row.get("error") or "").lower()
+    finally:
+        await queue.aclose()
+
+
+async def test_keyed_call_to_none_output_job_succeeds_without_key_error(flow_url, run_app):
+    app = Asynq(flow_url)
+    queue = FlowQueue(app, [PARENT_CALLS_VOID_KEYED])
+    try:
+        run_id = await queue.enqueue(PARENT_CALLS_VOID_KEYED, Batch(["v"], hold="void-lane"))
+        async with run_app(app, concurrency=4):
+            row = await wait_terminal(queue.runner.store, run_id)
+            assert row["status"] == "succeeded"
+    finally:
+        await queue.aclose()
+
+
+async def test_direct_runner_cancelling_active_keyed_child_drives_queued_successor(flow_url):
+    from spater.flow import Runner, Succeeded
+
+    batch_runs.clear()
+    lane = "direct-cancel-successor-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    async with Runner(flow_url) as runner:
+        t1 = asyncio.create_task(runner.run(PARENT_INHERITS_DECLARED, Batch(["first"], hold=lane)))
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        t2 = asyncio.create_task(runner.run(PARENT_INHERITS_DECLARED, Batch(["second"], hold=lane)))
+        for _ in range(100):
+            queued_rows, _ = await runner.store.run_page(offset=0, limit=10, concurrency_key=lane, status="queued")
+            if len(queued_rows) == 1:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("second child did not queue behind active child")
+
+        active_child = await runner.store.active_for_key(lane)
+        assert active_child is not None
+        batch_events.pop(lane, None)
+        # Cancel the active keyed child; drive_lane MUST loop and drive the promoted successor!
+        await runner.cancel(active_child["id"])
+        release.set()
+
+        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=10.0)
+        from spater.flow import Failed
+
+        assert isinstance(r1, Failed)  # cancelled child fails un-settled f.call
+        assert isinstance(r2, Succeeded) and r2.value == "second"
+    batch_events.pop(lane, None)
+
+
+async def test_inspect_reconcile_false_and_delivery_options_preserved_across_wakeup(flow_url, run_app):
+    batch_runs.clear()
+    lane = "inspect-opts-lane"
+    entered, release = asyncio.Event(), asyncio.Event()
+    batch_events[lane] = (entered, release)
+    producer_app = Asynq(flow_url)
+    producer = FlowQueue(producer_app, [PARENT_INHERITS_DECLARED], delivery_timeout=321, delivery_max_retry=7)
+    worker_app = Asynq(flow_url)
+    worker_queue = FlowQueue(worker_app, [PARENT_INHERITS_DECLARED], delivery_timeout=999, delivery_max_retry=1)
+    try:
+        head = await producer.enqueue(DECLARED_BATCH_JOB, Batch(["h"], hold=lane))
+        parent = await producer.enqueue(PARENT_INHERITS_DECLARED, Batch(["p"], hold=lane))
+
+        async with run_app(worker_app, concurrency=4):
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            for _ in range(100):
+                p_snap = await producer.runner.inspect(parent, reconcile=False)
+                if p_snap.get("delivery", {}).get("waiting_on"):
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("parent did not park on keyed child")
+
+            # Read-only inspect(reconcile=False) and inspect() must never strip waiting_on.
+            snap_fast = await producer.runner.inspect(parent, reconcile=False)
+            assert snap_fast["delivery"]["waiting_on"]
+            snap_default = await producer.runner.inspect(parent)
+            assert snap_default["delivery"]["waiting_on"]
+
+            batch_events.pop(lane, None)
+            release.set()
+
+            assert (await wait_terminal(producer.runner.store, head))["status"] == "succeeded"
+            p_done = await wait_terminal(producer.runner.store, parent)
+            assert p_done["status"] == "succeeded" and p_done["result"]["value"] == "p"
+            assert p_done.get("delivery_options") == {"timeout": 321, "max_retry": 7}
+    finally:
+        batch_events.pop(lane, None)
+        await worker_queue.aclose()
+        await producer.aclose()

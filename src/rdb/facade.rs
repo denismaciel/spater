@@ -19,13 +19,13 @@ use super::Error;
 use super::RedisRdb;
 use super::{Result, LEASE_DURATION};
 use crate::base::{pb, TaskMessage, TaskState};
-use crate::client::TaskInfo;
+use crate::client::{CoalescePolicy, TaskInfo};
 
 enum Backend {
     #[cfg(feature = "redis")]
     Redis(RedisRdb),
     #[cfg(feature = "postgres")]
-    Postgres(PgRdb),
+    Postgres(Box<PgRdb>),
     #[cfg(feature = "memory")]
     Memory(MemoryRdb),
 }
@@ -83,7 +83,9 @@ impl Rdb {
         let backend = if is_postgres_url(url) {
             #[cfg(feature = "postgres")]
             {
-                Backend::Postgres(PgRdb::connect_with_pool_size(url, pool_size).await?)
+                Backend::Postgres(Box::new(
+                    PgRdb::connect_with_pool_size(url, pool_size).await?,
+                ))
             }
             #[cfg(not(feature = "postgres"))]
             {
@@ -195,6 +197,17 @@ delegate! {
     fn ping(&self) -> Result<()>;
     fn enqueue(&self, msg: &TaskMessage, now_nanos: i64) -> Result<()>;
     fn enqueue_unique(&self, msg: &TaskMessage, ttl_secs: i64, now_nanos: i64) -> Result<()>;
+    fn enqueue_keyed(
+        &self,
+        msg: &TaskMessage,
+        concurrency_key: &str,
+        coalesce: Option<CoalescePolicy>,
+    ) -> Result<TaskInfo>;
+    fn list_by_concurrency_key(
+        &self,
+        concurrency_key: &str,
+        queue: Option<&str>,
+    ) -> Result<Vec<TaskInfo>>;
     fn schedule(&self, msg: &TaskMessage, process_at_unix: i64) -> Result<()>;
     fn schedule_unique(&self, msg: &TaskMessage, process_at_unix: i64, ttl_secs: i64) -> Result<()>;
     fn dequeue_with_lease(&self, qnames: &[&str], lease: Duration)

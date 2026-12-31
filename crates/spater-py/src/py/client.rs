@@ -11,7 +11,7 @@ use super::aio::future_into_py;
 use super::errors::rdb_err;
 use super::{block_rdb, future_rdb, non_negative_secs, positive_ts, resolve_rdb, PyBackend, Secs};
 use crate::runtime;
-use spater::client::{self, EnqueueOptions, TaskInfo};
+use spater::client::{self, CoalescePolicy, EnqueueOptions, TaskInfo};
 use spater::postgres::{self, ParamStyle};
 use spater::rdb::Rdb;
 
@@ -96,6 +96,14 @@ impl PyTaskInfo {
     fn last_failed_at(&self) -> Option<DateTime<Utc>> {
         positive_ts(self.0.msg.last_failed_at)
     }
+    #[getter]
+    fn concurrency_key(&self) -> Option<&str> {
+        self.0.concurrency_key.as_deref()
+    }
+    #[getter]
+    fn coalesced_count(&self) -> i32 {
+        self.0.coalesced_count
+    }
 
     /// `TaskInfo[R]` in annotations names the task's decoded result type.
     #[classmethod]
@@ -138,6 +146,8 @@ pub(crate) fn enqueue_options(
     retention: Option<Secs>,
     group: Option<String>,
     headers: Option<HashMap<String, String>>,
+    concurrency_key: Option<String>,
+    coalesce: Option<CoalescePolicy>,
 ) -> PyResult<EnqueueOptions> {
     let (timeout, unique, retention) = (
         timeout.map(|s| s.0),
@@ -169,7 +179,20 @@ pub(crate) fn enqueue_options(
         retention,
         group,
         headers: headers.unwrap_or_default(),
+        concurrency_key,
+        coalesce,
     })
+}
+
+pub(crate) fn parse_coalesce(coalesce: Option<&str>) -> PyResult<Option<CoalescePolicy>> {
+    match coalesce {
+        None => Ok(None),
+        Some("keep_latest") => Ok(Some(CoalescePolicy::KeepLatest)),
+        Some("keep_first") => Ok(Some(CoalescePolicy::KeepFirst)),
+        Some(_) => Err(PyValueError::new_err(
+            "coalesce must be 'keep_latest' or 'keep_first'",
+        )),
+    }
 }
 
 /// Enqueues tasks. Safe to share between threads and event loops.
@@ -207,6 +230,7 @@ impl PyClient {
         task_type, payload = None, *, queue = None, max_retry = None, task_id = None,
         timeout = None, deadline = None, unique = None, process_at = None,
         process_in = None, retention = None, group = None, headers = None,
+        concurrency_key = None, coalesce = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn enqueue(
@@ -225,10 +249,24 @@ impl PyClient {
         retention: Option<Secs>,
         group: Option<String>,
         headers: Option<HashMap<String, String>>,
+        concurrency_key: Option<String>,
+        coalesce: Option<&str>,
     ) -> PyResult<PyTaskInfo> {
+        let policy = parse_coalesce(coalesce)?;
         let opts = enqueue_options(
-            queue, max_retry, task_id, timeout, deadline, unique, process_at, process_in,
-            retention, group, headers,
+            queue,
+            max_retry,
+            task_id,
+            timeout,
+            deadline,
+            unique,
+            process_at,
+            process_in,
+            retention,
+            group,
+            headers,
+            concurrency_key,
+            policy,
         )?;
         runtime::block_on(
             py,
@@ -244,6 +282,7 @@ impl PyClient {
         task_type, payload = None, *, queue = None, max_retry = None, task_id = None,
         timeout = None, deadline = None, unique = None, process_at = None,
         process_in = None, retention = None, group = None, headers = None,
+        concurrency_key = None, coalesce = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn _aenqueue<'py>(
@@ -262,10 +301,24 @@ impl PyClient {
         retention: Option<Secs>,
         group: Option<String>,
         headers: Option<HashMap<String, String>>,
+        concurrency_key: Option<String>,
+        coalesce: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let policy = parse_coalesce(coalesce)?;
         let opts = enqueue_options(
-            queue, max_retry, task_id, timeout, deadline, unique, process_at, process_in,
-            retention, group, headers,
+            queue,
+            max_retry,
+            task_id,
+            timeout,
+            deadline,
+            unique,
+            process_at,
+            process_in,
+            retention,
+            group,
+            headers,
+            concurrency_key,
+            policy,
         )?;
         let rdb = self.rdb.clone();
         future_into_py(py, async move {
@@ -315,7 +368,7 @@ fn pg_enqueue_statement(
 ) -> PyResult<(&'static str, PgRow, PyTaskInfo)> {
     let opts = enqueue_options(
         queue, max_retry, task_id, timeout, deadline, None, process_at, process_in, retention,
-        group, headers,
+        group, headers, None, None,
     )?;
     let style = match paramstyle {
         "format" => ParamStyle::Format,
