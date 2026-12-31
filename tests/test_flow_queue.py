@@ -1587,3 +1587,11 @@ async def test_inspect_reconcile_false_and_delivery_options_preserved_across_wak
         batch_events.pop(lane, None)
         await worker_queue.aclose()
         await producer.aclose()
+
+
+async def test_flow_queue_init_is_lazy_for_unreachable_postgres() -> None:
+    app = Asynq("postgresql://postgres@127.0.0.1:1/nonexistent")
+    queue = FlowQueue(app, [DECLARED_BATCH_JOB])
+    assert app._inspector is None
+    assert queue.runner._inspector is None
+    await queue.aclose()

@@ -128,7 +128,7 @@ class Runner:
         middleware: Sequence[StepMiddleware] = (),
         on_error: Sequence[StepErrorHandler] = (),
         pool_size: int = 4,
-        inspector: Inspector | None = None,
+        inspector: Inspector | Callable[[], Inspector] | None = None,
     ) -> None:
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
@@ -141,7 +141,10 @@ class Runner:
         self.executor: StepExecutor = LocalExecutor() if executor is None else executor
         self._middleware: list[StepMiddleware] = list(middleware)
         self._error_handlers: list[StepErrorHandler] = list(on_error)
-        self._inspector: Inspector | None = inspector
+        self._inspector: Inspector | None = inspector if isinstance(inspector, Inspector) else None
+        self._inspector_factory: Callable[[], Inspector] | None = (
+            None if inspector is None or isinstance(inspector, Inspector) else inspector
+        )
         self._keyed_jobs: dict[tuple[str, str], Job[Any, Any]] = {}
         self._keyed_drivers: dict[str, asyncio.Task[None]] = {}
         self._keyed_dirty: set[str] = set()
@@ -413,7 +416,9 @@ class Runner:
             watch = await self.store.delivery_watch(row["root_id"])
             if watch:
                 if self._inspector is None:
-                    self._inspector = Inspector(self.url)
+                    self._inspector = (
+                        self._inspector_factory() if self._inspector_factory is not None else Inspector(self.url)
+                    )
                 if await _reconcile_delivery(self.store, self._inspector, watch):
                     row = await self.store.get(row["id"])
         return row
