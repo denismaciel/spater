@@ -68,6 +68,7 @@ fn assert_queue_invariants(rdb: &MemoryRdb, qname: &str) {
                 TaskState::Scheduled | TaskState::Retry => t.process_at.unwrap_or_default(),
                 TaskState::Archived => t.archived_at.unwrap_or_default(),
                 TaskState::Completed => t.expires_at.unwrap_or_default(),
+                TaskState::Queued => t.queued_at.unwrap_or_default(),
                 TaskState::Aggregating => t.grouped_at.unwrap_or_default(),
             };
             assert_eq!(*ts, expected_ts, "wrong timestamp key for {id}");
@@ -80,6 +81,7 @@ fn assert_queue_invariants(rdb: &MemoryRdb, qname: &str) {
     check_set(&q.retry, TaskState::Retry, None, None);
     check_set(&q.archived, TaskState::Archived, None, None);
     check_set(&q.completed, TaskState::Completed, None, None);
+    check_set(&q.queued, TaskState::Queued, None, None);
     for (g, members) in &q.groups {
         check_set(members, TaskState::Aggregating, Some(g.as_str()), None);
     }
@@ -673,4 +675,123 @@ async fn scheduler_events_ordering_cap_and_pagination_overflow() {
     assert_eq!(all.len(), MAX_EVENTS as usize);
     assert_eq!(all[0].task_id, format!("t{}", MAX_EVENTS + 24));
     assert_eq!(all.last().unwrap().task_id, "t25");
+}
+
+#[tokio::test]
+async fn keyed_enqueue_coalesce_promotion_and_invariants() {
+    use crate::client::CoalescePolicy;
+
+    let url = unique_url("keyed_tasks");
+    let rdb = MemoryRdb::connect(&url).await.unwrap();
+
+    let mut m1 = msg("q", "k1");
+    m1.payload = b"first".to_vec();
+    let info1 = rdb
+        .enqueue_keyed(&m1, "lane:1", Some(CoalescePolicy::KeepLatest))
+        .await
+        .unwrap();
+    assert_eq!(info1.state, TaskState::Pending);
+    assert_eq!(info1.concurrency_key.as_deref(), Some("lane:1"));
+    assert_eq!(info1.coalesced_count, 0);
+    assert_queue_invariants(&rdb, "q");
+
+    // Second enqueue queues behind active/pending head; third coalesces into second.
+    let mut m2 = msg("q", "k2");
+    m2.payload = b"v1".to_vec();
+    let info2 = rdb
+        .enqueue_keyed(&m2, "lane:1", Some(CoalescePolicy::KeepLatest))
+        .await
+        .unwrap();
+    assert_eq!(info2.state, TaskState::Queued);
+    assert_eq!(info2.coalesced_count, 0);
+
+    let mut m3 = msg("q", "k3");
+    m3.payload = b"v2".to_vec();
+    let info3 = rdb
+        .enqueue_keyed(&m3, "lane:1", Some(CoalescePolicy::KeepLatest))
+        .await
+        .unwrap();
+    assert_eq!(info3.msg.id, "k2");
+    assert_eq!(info3.msg.payload, b"v2");
+    assert_eq!(info3.coalesced_count, 1);
+
+    // Non-coalescable barrier followed by keep_first coalescing.
+    let m4 = msg("q", "k4");
+    let info4 = rdb.enqueue_keyed(&m4, "lane:1", None).await.unwrap();
+    assert_eq!(info4.state, TaskState::Queued);
+
+    let mut m5 = msg("q", "k5");
+    m5.payload = b"a".to_vec();
+    let info5 = rdb
+        .enqueue_keyed(&m5, "lane:1", Some(CoalescePolicy::KeepFirst))
+        .await
+        .unwrap();
+    assert_eq!(info5.msg.id, "k5");
+
+    let mut m6 = msg("q", "k6");
+    m6.payload = b"b".to_vec();
+    let info6 = rdb
+        .enqueue_keyed(&m6, "lane:1", Some(CoalescePolicy::KeepFirst))
+        .await
+        .unwrap();
+    assert_eq!(info6.msg.id, "k5");
+    assert_eq!(info6.msg.payload, b"a");
+    assert_eq!(info6.coalesced_count, 1);
+    assert_queue_invariants(&rdb, "q");
+
+    let by_key = rdb
+        .list_by_concurrency_key("lane:1", Some("q"))
+        .await
+        .unwrap();
+    let key_ids: Vec<&str> = by_key.iter().map(|t| t.msg.id.as_str()).collect();
+    assert_eq!(key_ids, vec!["k1", "k2", "k4", "k5"]);
+
+    // Completing head promotes k2, then k4, then k5.
+    let (d1, _) = rdb
+        .dequeue_with_lease(&["q"], Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d1.id, "k1");
+    assert!(rdb
+        .dequeue_with_lease(&["q"], Duration::from_secs(30))
+        .await
+        .unwrap()
+        .is_none());
+    rdb.done(&d1).await.unwrap();
+    assert_queue_invariants(&rdb, "q");
+
+    let (d2, _) = rdb
+        .dequeue_with_lease(&["q"], Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d2.id, "k2");
+    assert_eq!(d2.payload, b"v2");
+    rdb.mark_as_complete(&d2).await.unwrap();
+    assert_queue_invariants(&rdb, "q");
+
+    let (d4, _) = rdb
+        .dequeue_with_lease(&["q"], Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d4.id, "k4");
+    rdb.archive(&d4, "err", None).await.unwrap();
+    assert_queue_invariants(&rdb, "q");
+
+    let (d5, _) = rdb
+        .dequeue_with_lease(&["q"], Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d5.id, "k5");
+    assert_eq!(d5.payload, b"a");
+    rdb.done(&d5).await.unwrap();
+    assert_queue_invariants(&rdb, "q");
+    assert!(rdb
+        .list_by_concurrency_key("lane:1", None)
+        .await
+        .unwrap()
+        .is_empty());
 }

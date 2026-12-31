@@ -10,13 +10,21 @@ class Inspector(_core.Inspector):
     ``postgresql://`` / ``postgres://``, or ``memory://<name>`` URLs.
 
     ``state`` arguments take ``"pending"``, ``"active"``, ``"scheduled"``,
-    ``"retry"``, ``"archived"``, ``"completed"``, or ``"aggregating"``
-    (the latter requires ``group=``).
+    ``"retry"``, ``"archived"``, ``"completed"``, ``"queued"``, or
+    ``"aggregating"`` (the latter requires ``group=``).
     """
 
     async def aget_task_info(self, queue: str, task_id: str) -> _core.TaskInfo:
         """Asynchronously fetch metadata and state for a single task."""
         return await self._aget_task_info(queue, task_id)
+
+    async def alist_by_concurrency_key(self, concurrency_key: str, *, queue: str | None = None) -> list[_core.TaskInfo]:
+        """Asynchronously list active, pending, retrying, and queued tasks for ``concurrency_key``."""
+        return await self._alist_by_concurrency_key(concurrency_key, queue=queue)
+
+    def list_queued_tasks(self, queue: str, *, page: int = 1, size: int = 30) -> list[_core.TaskInfo]:
+        """List tasks waiting in ``queue`` behind an active task with the same ``concurrency_key``."""
+        return self.list_tasks(queue, "queued", page=page, size=size)
 
     def list_pending_tasks(self, queue: str, *, page: int = 1, size: int = 30) -> list[_core.TaskInfo]:
         """List pending tasks in ``queue``."""

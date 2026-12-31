@@ -9,10 +9,11 @@ import math
 import sqlite3
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from uuid import NAMESPACE_URL, uuid5
 
 from spater._core import _FlowStore, _FlowTransaction
 
@@ -63,6 +64,12 @@ _SCHEMA: tuple[LiteralString, ...] = (
     """CREATE TABLE IF NOT EXISTS flow_node_runs (
        run_id text NOT NULL REFERENCES flow_runs(id), node_id text NOT NULL, attempt integer NOT NULL,
        record text NOT NULL, payload text, PRIMARY KEY(run_id, node_id, attempt))""",
+    """CREATE TABLE IF NOT EXISTS flow_waiters (
+       target_run_id text NOT NULL REFERENCES flow_runs(id),
+       waiter_root_id text NOT NULL REFERENCES flow_runs(id),
+       waiter_run_id text NOT NULL,
+       waiter_node_id text NOT NULL,
+       PRIMARY KEY(waiter_run_id, waiter_node_id))""",
 )
 
 _HISTORY_INDEXES: tuple[LiteralString, ...] = (
@@ -74,6 +81,8 @@ _HISTORY_INDEXES: tuple[LiteralString, ...] = (
     "CREATE UNIQUE INDEX IF NOT EXISTS flow_runs_active_key ON flow_runs(concurrency_key) WHERE id = root_id AND concurrency_key IS NOT NULL AND status IN ('running', 'cancelling')",
     "CREATE INDEX IF NOT EXISTS flow_runs_queued_key ON flow_runs(concurrency_key, started_at, id) WHERE id = root_id AND concurrency_key IS NOT NULL AND status = 'queued'",
     "CREATE INDEX IF NOT EXISTS flow_runs_concurrency_key_started ON flow_runs(concurrency_key, started_at DESC, id DESC) WHERE id = root_id AND concurrency_key IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS flow_waiters_target ON flow_waiters(target_run_id)",
+    "CREATE INDEX IF NOT EXISTS flow_waiters_root ON flow_waiters(waiter_root_id)",
 )
 
 
@@ -89,11 +98,16 @@ class InputConflict(ValueError):
         self.prior_input = prior_input
 
 
+class DeadlockError(ValueError):
+    """A keyed child call would create a circular wait on concurrency keys."""
+
+
 @dataclass(frozen=True)
 class PendingWake:
     """The previous delivery may publish its committed continuation again."""
 
-    due: float
+    due: float | None = None
+    waiting_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,6 +124,8 @@ class DeliveryWatch:
     queue: str | None
     pending_publish: bool = False
     concurrency_key: str | None = None
+    waiting_on: tuple[str, ...] = ()
+    due: float | None = None
 
 
 def _watch(row: tuple[Any, ...]) -> DeliveryWatch | None:
@@ -118,6 +134,10 @@ def _watch(row: tuple[Any, ...]) -> DeliveryWatch | None:
     delivery = root.get("delivery", {})
     if not delivery.get("expected"):
         return None
+    raw_waiting = delivery.get("waiting_on")
+    waiting_on = tuple(str(x) for x in raw_waiting) if isinstance(raw_waiting, list) else ()
+    raw_due = delivery.get("due")
+    due = float(raw_due) if isinstance(raw_due, (int, float)) else None
     return DeliveryWatch(
         root_id,
         generation,
@@ -126,6 +146,8 @@ def _watch(row: tuple[Any, ...]) -> DeliveryWatch | None:
         root.get("broker_queue"),
         bool(delivery.get("pending_publish", False)),
         root.get("concurrency_key"),
+        waiting_on,
+        due,
     )
 
 
@@ -168,7 +190,7 @@ class _DB:
             return None
         nxt = _read(next_record)
         delivery: dict[str, Any] = {"expected": nxt["id"], "pending_publish": True}
-        if opts := nxt.pop("delivery_options", None):
+        if opts := nxt.get("delivery_options"):
             delivery.update(opts)
         nxt.pop("coalesce", None)
         nxt.update(status="running", delivery=delivery)
@@ -271,11 +293,44 @@ class _Memory:
         self.offset = 0.0
         self.lock = Lock()
         self.waiters: dict[asyncio.Event, asyncio.AbstractEventLoop] = {}
+        self.run_waiters: dict[str, dict[asyncio.Event, asyncio.AbstractEventLoop]] = {}
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         weakref.finalize(self, self.conn.close)
         self.conn.execute("PRAGMA foreign_keys = ON")
         for stmt in (*_SCHEMA, *_HISTORY_INDEXES):
             self.conn.execute(stmt)
+
+    def notify_run(self, run_id: str) -> None:
+        with self.lock:
+            waiters = tuple(self.run_waiters.get(run_id, {}).items())
+        for changed, loop in waiters:
+            try:
+                loop.call_soon_threadsafe(changed.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+    async def wait_until_terminal(self, run_id: str) -> Record:
+        loop = asyncio.get_running_loop()
+        while True:
+            changed = asyncio.Event()
+            with self.lock:
+                row = self.conn.execute("SELECT record FROM flow_runs WHERE id=?", (run_id,)).fetchone()
+                if row is None:
+                    raise KeyError(run_id)
+                rec = _read(row[0])
+                if rec["status"] in _TERMINAL:
+                    return rec
+                self.run_waiters.setdefault(run_id, {})[changed] = loop
+            try:
+                await changed.wait()
+            finally:
+                with self.lock:
+                    bucket = self.run_waiters.get(run_id)
+                    if bucket is not None:
+                        bucket.pop(changed, None)
+                        if not bucket:
+                            del self.run_waiters[run_id]
 
     def clock(self) -> float:
         with self.lock:
@@ -335,7 +390,9 @@ def reset_memory(url: str | None) -> None:
 
 
 def advance_memory(url: str, seconds: float) -> None:
-    _memory(url).advance(seconds)
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("seconds must be a finite non-negative number")
+    _memory(url).advance(float(seconds))
 
 
 def now(url: str) -> float:
@@ -370,6 +427,21 @@ class RunStore:
             await asyncio.sleep(max(0.0, due - self.clock()))
         else:
             await self._memory.wait_until(due)
+
+    async def wait_until_terminal(self, run_id: str) -> Record:
+        if self._memory is not None:
+            return await self._memory.wait_until_terminal(run_id)
+        delay = 0.02
+        while True:
+            row = await self.get(run_id)
+            if row["status"] in _TERMINAL:
+                return row
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.5)
+
+    def _notify_terminal(self, run_id: str) -> None:
+        if self._memory is not None:
+            self._memory.notify_run(run_id)
 
     async def _postgres(self, fn: Callable[[_DB], Awaitable[T]]) -> T:
         assert self._pool is not None
@@ -479,6 +551,46 @@ class RunStore:
         coalesce: Callable[[Any], Any] | None = None,
     ) -> tuple[Record, bool]:
         """Atomically admit, queue, or coalesce a root run under its `concurrency_key`."""
+        return await self._enqueue_keyed_impl(
+            run,
+            definition_json,
+            graph=graph,
+            on_duplicate=on_duplicate,
+            coalesce=coalesce,
+            waiter=None,
+        )
+
+    async def enqueue_keyed_for_waiter(
+        self,
+        run: Record,
+        definition_json: str,
+        *,
+        graph: Record | None = None,
+        owner: Owner,
+        waiter_run_id: str,
+        waiter_node_id: str,
+        coalesce: Callable[[Any], Any] | None = None,
+    ) -> tuple[Record, bool]:
+        """Idempotently admit/queue/coalesce a keyed root run and register the caller as a durable waiter."""
+        return await self._enqueue_keyed_impl(
+            run,
+            definition_json,
+            graph=graph,
+            on_duplicate="use_existing",
+            coalesce=coalesce,
+            waiter=(owner, waiter_run_id, waiter_node_id),
+        )
+
+    async def _enqueue_keyed_impl(
+        self,
+        run: Record,
+        definition_json: str,
+        *,
+        graph: Record | None,
+        on_duplicate: Literal["fail", "use_existing"],
+        coalesce: Callable[[Any], Any] | None,
+        waiter: tuple[Owner, str, str] | None,
+    ) -> tuple[Record, bool]:
         if run["definition"] != hashlib.sha256(definition_json.encode()).hexdigest():
             raise ValueError("run definition digest does not match its JSON")
         if run.get("parent_id") is not None or run["id"] != run["root_id"]:
@@ -493,17 +605,46 @@ class RunStore:
         def handle_duplicate(prior: Record) -> tuple[Record, bool]:
             if on_duplicate == "fail":
                 raise RunExistsError(f"run {run['id']!r} already exists")
+            if prior["id"] != prior["root_id"]:
+                raise ValueError(f"run {run['id']!r} is a child run, not a root run")
             if prior["job"] != run["job"]:
                 raise ValueError(f"run {run['id']!r} belongs to job {prior['job']!r}, not {run['job']!r}")
+            if prior.get("concurrency_key") != key:
+                raise ValueError(
+                    f"run {run['id']!r} belongs to concurrency_key {prior.get('concurrency_key')!r}, not {key!r}"
+                )
             needs_publish = prior["status"] == "running" and bool(prior.get("delivery", {}).get("pending_publish"))
             return prior, needs_publish
+
+        async def record_waiter(db: _DB, target: Record) -> None:
+            if waiter is not None and target["status"] not in _TERMINAL:
+                waiter_owner, waiter_run_id, waiter_node_id = waiter
+                await db.tx.add_waiter(target["id"], waiter_owner[0], waiter_run_id, waiter_node_id)
 
         async def enqueue(db: _DB) -> tuple[Record, bool]:
             nonlocal registered
             await db.tx.lock_key(key)
+            if waiter is not None:
+                waiter_owner, waiter_run_id, waiter_node_id = waiter
+                if await db.root(waiter_owner, share=True) != "running":
+                    raise ClaimLost("waiter root is closed to new work")
+                if waiter_run_id != waiter_owner[0]:
+                    wrun = await db.run(waiter_run_id)
+                    if wrun["root_id"] != waiter_owner[0] or wrun["status"] != "running":
+                        raise ClaimLost("waiter run is inactive or belongs to a different root")
+                prior_target_id = await db.tx.waiter_target(waiter_run_id, waiter_node_id)
+                if prior_target_id is not None:
+                    prior_target = await db.run(prior_target_id)
+                    needs_publish = prior_target["status"] == "running" and bool(
+                        prior_target.get("delivery", {}).get("pending_publish")
+                    )
+                    return prior_target, needs_publish
+
             existing = await db.tx.run(run["id"])
             if existing is not None:
-                return handle_duplicate(_read(existing))
+                prior, needs_publish = handle_duplicate(_read(existing))
+                await record_waiter(db, prior)
+                return prior, needs_publish
 
             active_json = await db.tx.active_for_key(key)
             if active_json is None:
@@ -513,18 +654,51 @@ class RunStore:
                 delivery: dict[str, Any] = {"expected": run["id"], "pending_publish": True}
                 if opts := run.get("delivery_options"):
                     delivery.update(opts)
-                record: Record = {k: v for k, v in run.items() if k != "delivery_options"} | {
-                    "status": "running",
-                    "delivery": delivery,
-                }
+                record: Record = {**run, "status": "running", "delivery": delivery}
                 if not await db.tx.insert_run(
                     (record["id"], record["root_id"], digest),
                     (None, None, None, None),
                     (0, "running", _dump(record)),
                     (_dump(record["job"]), record["started_at"], _dump(record.get("rerun_of")), key),
                 ):
-                    return handle_duplicate(await db.run(run["id"]))
+                    prior, needs_publish = handle_duplicate(await db.run(run["id"]))
+                    await record_waiter(db, prior)
+                    return prior, needs_publish
+                await record_waiter(db, record)
                 return record, True
+
+            active = _read(active_json)
+            if waiter is not None:
+                waiter_root_id = waiter[0][0]
+                stack = [str(active["id"])]
+                visited: set[str] = set()
+                while stack:
+                    cur_id = stack.pop()
+                    if cur_id == waiter_root_id:
+                        raise DeadlockError(
+                            f"deadlock: run {waiter_root_id!r} cannot await a child on concurrency_key {key!r}"
+                        )
+                    if cur_id in visited:
+                        continue
+                    visited.add(cur_id)
+                    try:
+                        cur = await db.run(cur_id)
+                    except KeyError:
+                        continue
+                    cur_waiting = cur.get("delivery", {}).get("waiting_on")
+                    if isinstance(cur_waiting, list):
+                        for dep in cur_waiting:
+                            dep_id = str(dep)
+                            stack.append(dep_id)
+                            try:
+                                dep_row = await db.run(dep_id)
+                            except KeyError:
+                                continue
+                            dep_key = dep_row.get("concurrency_key")
+                            if dep_key is not None and dep_row["status"] == "queued":
+                                dep_active = await db.tx.active_for_key(dep_key)
+                                if dep_active is not None:
+                                    stack.append(str(_read(dep_active)["id"]))
 
             tail_json = await db.tx.queued_for_key(key, True)
             tail = _read(tail_json) if tail_json is not None else None
@@ -539,13 +713,14 @@ class RunStore:
                 tail["input"] = coalesce(tail["input"])
                 tail["coalesced_count"] = int(tail.get("coalesced_count", 0)) + 1
                 await db.write_run(tail)
+                await record_waiter(db, tail)
                 return tail, False
 
             if not def_known:
                 await db.tx.register(digest, definition_json, None if graph is None else _dump(graph))
                 registered = True
             # Keep per-key FIFO timestamps strictly monotonic even on the same clock tick.
-            floor = float(tail["started_at"] if tail is not None else _read(active_json)["started_at"])
+            floor = float(tail["started_at"] if tail is not None else active["started_at"])
             started_at = float(run["started_at"])
             if started_at <= floor:
                 started_at = math.nextafter(floor, math.inf)
@@ -559,13 +734,54 @@ class RunStore:
                 (0, "queued", _dump(queued_record)),
                 (_dump(queued_record["job"]), started_at, _dump(queued_record.get("rerun_of")), key),
             ):
-                return handle_duplicate(await db.run(run["id"]))
+                prior, needs_publish = handle_duplicate(await db.run(run["id"]))
+                await record_waiter(db, prior)
+                return prior, needs_publish
+            await record_waiter(db, queued_record)
             return queued_record, False
 
         record, needs_publish = await self._transaction(enqueue)
         if registered and graph is not None:
             self._known_defs.add(digest)
         return record, needs_publish
+
+    async def clear_waiter(self, waiter_run_id: str, waiter_node_id: str) -> None:
+        await self._transaction(lambda db: db.tx.remove_waiter(waiter_run_id, waiter_node_id))
+
+    async def waiters_for_target(self, target_run_id: str) -> list[str]:
+        return await self._transaction(lambda db: db.tx.waiters_for_target(target_run_id))
+
+    async def wake_waiter(self, waiter_root_id: str, completed_target_id: str) -> Record | None:
+        """Transition a parked waiter whose target completed into `pending_publish` for immediate wakeup."""
+
+        async def wake(db: _DB) -> Record | None:
+            target = await db.run(completed_target_id)
+            if target["status"] not in _TERMINAL:
+                return None
+            row = await db.tx.lock_root(waiter_root_id, False, True)
+            if row is None:
+                return None
+            root = _read(row[1])
+            if root["status"] != "running":
+                return None
+            delivery = root.get("delivery", {})
+            waiting_on = delivery.get("waiting_on")
+            if not isinstance(waiting_on, list) or completed_target_id not in waiting_on:
+                return None
+            expected = delivery.get("expected")
+            if not expected:
+                return None
+            if delivery.get("due") is not None:
+                # A future timer task already exists under `expected`; allocate a fresh immediate token.
+                expected = str(uuid5(NAMESPACE_URL, f"spater.flow/wake/{expected}/{completed_target_id}"))
+            root["delivery"] = {
+                "expected": expected,
+                "pending_publish": True,
+            }
+            await db.write_run(root)
+            return root
+
+        return await self._transaction(wake)
 
     async def active_for_key(self, concurrency_key: str) -> Record | None:
         async def load(db: _DB) -> Record | None:
@@ -579,10 +795,27 @@ class RunStore:
 
     async def cancel(self, run_id: str) -> Record:
         """Atomically cancel a root run, fencing any active worker."""
+        record, _ = await self.cancel_with_tokens(run_id)
+        return record
+
+    async def cancel_with_tokens(self, run_id: str) -> tuple[Record, tuple[str, ...]]:
+        """Atomically cancel a root run and return any delivery tokens that were active prior to cancel."""
         finished = self.clock()
 
-        async def cancel(db: _DB) -> Record:
-            key = await db.lock_key_for_root(run_id)
+        class _RetryWithKey(Exception):
+            def __init__(self, key: str | None) -> None:
+                self.key = key
+
+        expected_key: str | None = None
+        use_hint = False
+
+        async def cancel_tx(db: _DB) -> tuple[Record, tuple[str, ...]]:
+            if use_hint:
+                key = expected_key
+                if key is not None:
+                    await db.tx.lock_key(key)
+            else:
+                key = await db.lock_key_for_root(run_id)
             row = await db.tx.lock_root(run_id, False, True)
             if row is None:
                 try:
@@ -591,22 +824,43 @@ class RunStore:
                     raise KeyError(run_id) from None
                 raise ValueError(f"cancel the root run {existing['root_id']!r} instead of mapped child {run_id!r}")
             root = _read(row[1])
+            actual_key = root.get("concurrency_key")
+            if actual_key != key:
+                raise _RetryWithKey(actual_key)
+            delivery = root.get("delivery", {})
+            tokens = tuple(
+                dict.fromkeys(
+                    str(tok)
+                    for tok in (delivery.get("expected"), delivery.get("previous"))
+                    if isinstance(tok, str) and tok
+                )
+            )
             if root["status"] in _TERMINAL:
-                return root
+                return root, tokens
             if root.get("pending_failure"):
                 await db.write_run(root, fence=True)
                 failed = await db.finish_failure(root, finished)
-                await db.promote_next(key)
-                return failed
+                await db.tx.remove_waiters_for_root(run_id)
+                await db.promote_next(actual_key)
+                return failed, tokens
             if "delivery" in root:
                 root["delivery"] = {"expected": None}
             root.update(status="cancelled", finished_at=finished)
             await db.terminalize(root, fence=True)
             await db.cancel_descendants(run_id, finished)
-            await db.promote_next(key)
-            return root
+            await db.tx.remove_waiters_for_root(run_id)
+            await db.promote_next(actual_key)
+            return root, tokens
 
-        return await self._transaction(cancel)
+        while True:
+            try:
+                res, tokens = await self._transaction(cancel_tx)
+                break
+            except _RetryWithKey as retry:
+                expected_key = retry.key
+                use_hint = True
+        self._notify_terminal(run_id)
+        return res, tokens
 
     async def run_page(
         self,
@@ -695,7 +949,9 @@ class RunStore:
             delivery = root.get("delivery", {})
             if task_id != delivery.get("expected", root_id):
                 if task_id == delivery.get("previous"):
-                    return PendingWake(delivery["due"])
+                    raw_waiting = delivery.get("waiting_on")
+                    waiting = tuple(str(x) for x in raw_waiting) if isinstance(raw_waiting, list) else ()
+                    return PendingWake(delivery.get("due"), waiting)
                 return ObsoleteDelivery()
             root["delivery"] = {"expected": task_id}
             await db.write_run(root, fence=True)
@@ -703,21 +959,47 @@ class RunStore:
 
         return await self._transaction(claim)
 
-    async def park_delivery(self, root_id: str, task_id: str, next_id: str, due: float, owner: Owner) -> None:
-        """Commit a continuation before publishing it. The previous token can only republish that wake."""
+    async def park_delivery(
+        self,
+        root_id: str,
+        task_id: str,
+        next_id: str,
+        due: float | None,
+        owner: Owner,
+        *,
+        waiting_on: Sequence[str] = (),
+    ) -> bool:
+        """Commit a continuation before publishing it. Returns `True` when a waited target is already terminal."""
         if next_id == task_id:
             raise ValueError("continuation must have a new task ID")
 
-        async def park(db: _DB) -> None:
+        async def park(db: _DB) -> bool:
             if owner[0] != root_id or await db.root(owner) != "running":
                 raise ClaimLost("run is inactive or belongs to a different root")
             root = await db.run(root_id)
             if root.get("delivery", {}).get("expected", root_id) != task_id:
                 raise ClaimLost("another delivery owns this run")
-            root["delivery"] = {"expected": next_id, "previous": task_id, "due": due}
+            if waiting_on:
+                for target_id in waiting_on:
+                    target = await db.run(target_id)
+                    if target["status"] in _TERMINAL:
+                        root["delivery"] = {
+                            "expected": next_id,
+                            "previous": task_id,
+                            "pending_publish": True,
+                        }
+                        await db.write_run(root)
+                        return True
+            new_delivery: dict[str, Any] = {"expected": next_id, "previous": task_id}
+            if due is not None:
+                new_delivery["due"] = due
+            if waiting_on:
+                new_delivery["waiting_on"] = list(waiting_on)
+            root["delivery"] = new_delivery
             await db.write_run(root)
+            return False
 
-        await self._transaction(park)
+        return await self._transaction(park)
 
     async def delivery_watches(self, after: str) -> tuple[str, list[DeliveryWatch]]:
         async def page(db: _DB) -> tuple[str, list[DeliveryWatch]]:
@@ -750,9 +1032,11 @@ class RunStore:
                 )
                 await db.terminalize(root)
                 await db.cancel_descendants(watch.root_id, finished)
+            await db.tx.remove_waiters_for_root(watch.root_id)
             await db.promote_next(key)
 
         await self._transaction(fail)
+        self._notify_terminal(watch.root_id)
 
     async def update(self, run_id: str, fields: Record, owner: Owner) -> None:
         if any(key in fields for key in _IDENTITY):
@@ -776,6 +1060,7 @@ class RunStore:
             if not is_child and run.get("pending_failure") is not None:
                 if status == "failed":
                     await db.finish_failure(run, fields["finished_at"])
+                    await db.tx.remove_waiters_for_root(run_id)
                     await db.promote_next(key)
                     return
                 if status in ("cancelling", "cancelled"):
@@ -790,9 +1075,12 @@ class RunStore:
             if not is_child and status in ("failed", "cancelled"):
                 await db.cancel_descendants(run_id, run["finished_at"])
             if not is_child:
+                await db.tx.remove_waiters_for_root(run_id)
                 await db.promote_next(key)
 
         await self._transaction(update)
+        if terminal_root:
+            self._notify_terminal(run_id)
 
     async def finish_failure(self, root_id: str, owner: Owner, finished_at: float) -> Record:
         is_root = root_id == owner[0]
@@ -811,10 +1099,14 @@ class RunStore:
                 raise ClaimLost("run is already terminal")
             result = await db.finish_failure(root, finished_at)
             if is_root:
+                await db.tx.remove_waiters_for_root(root_id)
                 await db.promote_next(key)
             return result
 
-        return await self._transaction(finish)
+        res = await self._transaction(finish)
+        if is_root:
+            self._notify_terminal(root_id)
+        return res
 
     async def attempt(self, run_id: str, node_id: str, attempt: int) -> Record | None:
         async def get(db: _DB) -> Record | None:
@@ -847,6 +1139,8 @@ class RunStore:
             for name, value in fields.items():
                 (payload if name in _PAYLOAD else record)[name] = value
             await db.tx.save_attempt(key, _dump(record), _dump(payload) if payload else None)
+            if fields.get("status") in ("succeeded", "failed"):
+                await db.tx.remove_waiter(run_id, node_id)
 
             if is_failure:
                 root = await db.run(owner[0] if failure_root is None else failure_root)

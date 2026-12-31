@@ -30,6 +30,7 @@ pub(super) struct Queue {
     pub(super) retry: BTreeSet<(DateTime<Utc>, String)>,
     pub(super) archived: BTreeSet<(DateTime<Utc>, String)>,
     pub(super) completed: BTreeSet<(DateTime<Utc>, String)>,
+    pub(super) queued: BTreeSet<(DateTime<Utc>, String)>,
     /// Unclaimed `Aggregating` tasks grouped by `group_key`. Empty groups are dropped.
     pub(super) groups: BTreeMap<String, BTreeSet<(DateTime<Utc>, String)>>,
     /// `(group, set_id)` -> deadline and claimed members `(grouped_at, task_id)`.
@@ -53,6 +54,10 @@ pub(super) struct Task {
     pub(super) result: Option<Vec<u8>>,
     pub(super) archived_at: Option<DateTime<Utc>>,
     pub(super) expires_at: Option<DateTime<Utc>>,
+    pub(super) concurrency_key: Option<String>,
+    pub(super) queued_at: Option<DateTime<Utc>>,
+    pub(super) coalescable: bool,
+    pub(super) coalesced_count: i32,
     pub(super) encoded_size: i64,
 }
 
@@ -81,6 +86,7 @@ enum IndexLoc {
     Retry(DateTime<Utc>),
     Archived(DateTime<Utc>),
     Completed(DateTime<Utc>),
+    Queued(DateTime<Utc>),
     Group(String, DateTime<Utc>),
     AggregationSet(String, String, DateTime<Utc>),
     None,
@@ -96,6 +102,7 @@ impl IndexLoc {
             TaskState::Retry => Self::Retry(ts),
             TaskState::Archived => Self::Archived(ts),
             TaskState::Completed => Self::Completed(ts),
+            TaskState::Queued => Self::Queued(ts),
             TaskState::Aggregating => match (&task.group_key, &task.aggregation_set) {
                 (Some(group), Some(set_id)) => {
                     Self::AggregationSet(group.clone(), set_id.clone(), ts)
@@ -127,6 +134,10 @@ impl Task {
             result: None,
             archived_at: None,
             expires_at: None,
+            concurrency_key: None,
+            queued_at: None,
+            coalescable: false,
+            coalesced_count: 0,
             encoded_size,
         }
     }
@@ -141,6 +152,8 @@ impl Task {
                 _ => None,
             },
             result: self.result.clone(),
+            concurrency_key: self.concurrency_key.clone(),
+            coalesced_count: self.coalesced_count,
         }
     }
 
@@ -151,6 +164,7 @@ impl Task {
         self.archived_at = None;
         self.expires_at = None;
         self.aggregation_set = None;
+        self.coalescable = false;
     }
 
     pub(super) fn make_archived(&mut self, now: DateTime<Utc>) {
@@ -159,6 +173,7 @@ impl Task {
         self.pending_since = None;
         self.process_at = None;
         self.aggregation_set = None;
+        self.coalescable = false;
     }
 
     pub(super) fn is_active(&self, lease_cutoff: Option<DateTime<Utc>>) -> bool {
@@ -177,6 +192,7 @@ impl Task {
             TaskState::Scheduled | TaskState::Retry => self.process_at,
             TaskState::Archived => self.archived_at,
             TaskState::Completed => self.expires_at,
+            TaskState::Queued => self.queued_at,
             TaskState::Aggregating => self.grouped_at,
         }
     }
@@ -212,6 +228,9 @@ impl Queue {
             }
             IndexLoc::Completed(ts) => {
                 self.completed.insert((ts, id));
+            }
+            IndexLoc::Queued(ts) => {
+                self.queued.insert((ts, id));
             }
             IndexLoc::Group(group, ts) => {
                 if let Some(members) = self.groups.get_mut(&group) {
@@ -250,6 +269,9 @@ impl Queue {
             }
             IndexLoc::Completed(ts) => {
                 self.completed.remove(&(ts, id.to_string()));
+            }
+            IndexLoc::Queued(ts) => {
+                self.queued.remove(&(ts, id.to_string()));
             }
             IndexLoc::Group(group, ts) => {
                 if let Some(members) = self.groups.get_mut(&group) {
@@ -345,6 +367,7 @@ impl Queue {
             Target::State(TaskState::Retry) => Some(&self.retry),
             Target::State(TaskState::Archived) => Some(&self.archived),
             Target::State(TaskState::Completed) => Some(&self.completed),
+            Target::State(TaskState::Queued) => Some(&self.queued),
             Target::State(TaskState::Aggregating) => None,
             Target::Group(g) => self.groups.get(g),
         }
@@ -358,6 +381,7 @@ impl Queue {
             Target::State(TaskState::Retry) => std::mem::take(&mut self.retry),
             Target::State(TaskState::Archived) => std::mem::take(&mut self.archived),
             Target::State(TaskState::Completed) => std::mem::take(&mut self.completed),
+            Target::State(TaskState::Queued) => std::mem::take(&mut self.queued),
             Target::State(TaskState::Aggregating) => BTreeSet::new(),
             Target::Group(g) => self.groups.remove(g).unwrap_or_default(),
         }
@@ -492,5 +516,55 @@ impl Data {
             return 0;
         };
         q.expire(now, &mut self.unique_locks)
+    }
+
+    pub(super) fn has_active_owner(&self, key: &str, exclude: Option<(&str, &str)>) -> bool {
+        self.queues.iter().any(|(qname, q)| {
+            q.tasks.values().any(|t| {
+                t.concurrency_key.as_deref() == Some(key)
+                    && matches!(
+                        t.state,
+                        TaskState::Pending | TaskState::Active | TaskState::Retry
+                    )
+                    && exclude != Some((qname.as_str(), t.msg.id.as_str()))
+            })
+        })
+    }
+
+    /// Promotes the oldest `queued` task for `key` to `pending` if no owner remains.
+    pub(super) fn promote_next_keyed(&mut self, key: &str) -> bool {
+        if self.has_active_owner(key, None) {
+            return false;
+        }
+        let mut oldest: Option<(DateTime<Utc>, String, String)> = None;
+        for (qname, q) in &self.queues {
+            for (queued_at, id) in &q.queued {
+                let Some(t) = q.tasks.get(id) else {
+                    continue;
+                };
+                if t.concurrency_key.as_deref() != Some(key) {
+                    continue;
+                }
+                let candidate = (*queued_at, id.clone(), qname.clone());
+                if oldest
+                    .as_ref()
+                    .is_none_or(|best| (candidate.0, &candidate.1) < (best.0, &best.1))
+                {
+                    oldest = Some(candidate);
+                }
+            }
+        }
+        let Some((_, id, qname)) = oldest else {
+            return false;
+        };
+        let now = self.now();
+        let Some(q) = self.queues.get_mut(&qname) else {
+            return false;
+        };
+        let _ = q.transition(&id, |t| {
+            t.make_pending(now);
+            Ok(())
+        });
+        true
     }
 }

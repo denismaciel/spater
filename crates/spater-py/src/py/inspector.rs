@@ -44,6 +44,7 @@ pub struct PyQueueInfo {
     archived: i64,
     completed: i64,
     aggregating: i64,
+    queued: i64,
     processed: i64,
     failed: i64,
     processed_total: i64,
@@ -67,6 +68,7 @@ impl From<QueueStats> for PyQueueInfo {
             archived: s.archived,
             completed: s.completed,
             aggregating: s.aggregating,
+            queued: s.queued,
             processed: s.processed,
             failed: s.failed,
             processed_total: s.processed_total,
@@ -81,9 +83,9 @@ impl From<QueueStats> for PyQueueInfo {
 impl PyQueueInfo {
     fn __repr__(&self) -> String {
         format!(
-            "QueueInfo(queue={:?}, size={}, pending={}, active={}, scheduled={}, retry={}, archived={}, completed={}, aggregating={}, paused={})",
+            "QueueInfo(queue={:?}, size={}, pending={}, active={}, scheduled={}, retry={}, archived={}, completed={}, aggregating={}, queued={}, paused={})",
             self.queue, self.size, self.pending, self.active, self.scheduled, self.retry,
-            self.archived, self.completed, self.aggregating, self.paused
+            self.archived, self.completed, self.aggregating, self.queued, self.paused
         )
     }
 }
@@ -269,7 +271,7 @@ impl PyInspector {
     }
 
     /// Tasks in `state` ("pending", "active", "scheduled", "retry",
-    /// "archived", "completed", or "aggregating" with `group`).
+    /// "archived", "completed", "queued", or "aggregating" with `group`).
     #[pyo3(signature = (queue, state, *, group = None, page = 1, size = 30))]
     fn list_tasks(
         &self,
@@ -283,6 +285,33 @@ impl PyInspector {
         let (st, page) = (self::state(state)?, page_index(page)?);
         let tasks = block_rdb(py, self.rdb.list_tasks(queue, st, group, page, size))?;
         Ok(tasks.into_iter().map(PyTaskInfo).collect())
+    }
+
+    #[pyo3(signature = (concurrency_key, *, queue = None))]
+    fn list_by_concurrency_key(
+        &self,
+        py: Python<'_>,
+        concurrency_key: &str,
+        queue: Option<&str>,
+    ) -> PyResult<Vec<PyTaskInfo>> {
+        let tasks = block_rdb(py, self.rdb.list_by_concurrency_key(concurrency_key, queue))?;
+        Ok(tasks.into_iter().map(PyTaskInfo).collect())
+    }
+
+    #[pyo3(signature = (concurrency_key, *, queue = None))]
+    fn _alist_by_concurrency_key<'py>(
+        &self,
+        py: Python<'py>,
+        concurrency_key: String,
+        queue: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let rdb = self.rdb.clone();
+        future_rdb(py, async move {
+            let tasks = rdb
+                .list_by_concurrency_key(&concurrency_key, queue.as_deref())
+                .await?;
+            Ok(tasks.into_iter().map(PyTaskInfo).collect::<Vec<_>>())
+        })
     }
 
     fn delete_task(&self, py: Python<'_>, queue: &str, task_id: &str) -> PyResult<()> {

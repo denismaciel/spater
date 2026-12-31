@@ -58,6 +58,11 @@ transaction_methods! {
     lock_key(key: String);
     active_for_key(key: String);
     queued_for_key(key: String, newest: bool);
+    waiter_target(waiter_run_id: String, waiter_node_id: String);
+    add_waiter(target_run_id: String, waiter_root_id: String, waiter_run_id: String, waiter_node_id: String);
+    remove_waiter(waiter_run_id: String, waiter_node_id: String);
+    remove_waiters_for_root(waiter_root_id: String);
+    waiters_for_target(target_run_id: String);
     lock_root(id: String, share: bool, record: bool);
     run(id: String);
     save(id: String, status: String, record: String, fence: bool);

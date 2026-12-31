@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import heapq
 import inspect
 import json
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from spater.inspector import Inspector
+from spater.options import CoalescePolicy
 
 from ._executor import LocalExecutor, StepCall, StepErrorHandler, StepExecutor, StepMiddleware, StepNext
 from ._graph import Graph, GraphEdge, GraphNode
@@ -23,6 +25,7 @@ from ._nodes import (
     DuplicatePolicy,
     FlowFailure,
     Job,
+    Ref,
     RunExistsError,
     _BranchNode,
     _CallNode,
@@ -34,7 +37,7 @@ from ._nodes import (
     _StepNode,
 )
 from ._run_calls import Env, Stored, call_sync, stored_inputs
-from ._run_store import ClaimLost, InputConflict, ObsoleteDelivery, PendingWake, open_store
+from ._run_store import ClaimLost, DeadlockError, InputConflict, ObsoleteDelivery, PendingWake, open_store
 from ._run_tasks import settle
 from ._run_values import canonical_input, decode, encode, preview, selected_type
 from ._types import Failed, NoneType, Succeeded, Ty, assert_never, branch_class, normalize, ref
@@ -51,7 +54,8 @@ T = TypeVar("T")
 
 @dataclass(frozen=True)
 class Parked:
-    due: float
+    due: float | None = None
+    waiting_on: tuple[str, ...] = ()
 
 
 class _Failure(Exception):
@@ -62,6 +66,49 @@ class _Failure(Exception):
 
 def _case_ref(cls: type[Any]) -> str:
     return "none" if cls is NoneType else ref(cls)
+
+
+class _CoalesceError(Exception):
+    """Wraps user-supplied coalesce callback errors so DB/fencing errors are never swallowed."""
+
+
+def _build_coalesce(
+    coalesce: CoalescePolicy | Callable[[Any, Any], Any] | None,
+    job: Job[Any, Any],
+    incoming_val: Any,
+    encoded_incoming: Any,
+    validate: Callable[[Job[Any, Any], Any], Any],
+    *,
+    wrap_errors: bool = False,
+) -> Callable[[Any], Any] | None:
+    if coalesce is None:
+        return None
+    if coalesce == "keep_latest":
+
+        def _keep_latest(_existing: Any) -> Any:
+            return encoded_incoming
+
+        return _keep_latest
+    if coalesce == "keep_first":
+
+        def _keep_first(existing: Any) -> Any:
+            return existing
+
+        return _keep_first
+    input_ty = normalize(job.input)
+
+    def _merge(existing_encoded: Any) -> Any:
+        try:
+            merged = coalesce(decode(existing_encoded, input_ty), incoming_val)
+            if inspect.isawaitable(merged):
+                raise TypeError("coalesce must be a synchronous callable")
+            return validate(job, merged)
+        except Exception as exc:
+            if wrap_errors:
+                raise _CoalesceError(f"{type(exc).__name__}: {exc}") from exc
+            raise
+
+    return _merge
 
 
 class Runner:
@@ -81,6 +128,7 @@ class Runner:
         middleware: Sequence[StepMiddleware] = (),
         on_error: Sequence[StepErrorHandler] = (),
         pool_size: int = 4,
+        inspector: Inspector | None = None,
     ) -> None:
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
@@ -93,7 +141,11 @@ class Runner:
         self.executor: StepExecutor = LocalExecutor() if executor is None else executor
         self._middleware: list[StepMiddleware] = list(middleware)
         self._error_handlers: list[StepErrorHandler] = list(on_error)
-        self._inspector: Inspector | None = None
+        self._inspector: Inspector | None = inspector
+        self._keyed_jobs: dict[tuple[str, str], Job[Any, Any]] = {}
+        self._keyed_drivers: dict[str, asyncio.Task[None]] = {}
+        self._keyed_dirty: set[str] = set()
+        self._closing: bool = False
 
     def middleware(self, fn: StepMiddleware) -> StepMiddleware:
         """Register step middleware (first registered is outermost)."""
@@ -132,11 +184,64 @@ class Runner:
         await self.aclose()
 
     async def aclose(self) -> None:
+        self._closing = True
+        drivers = list(self._keyed_drivers.values())
+        self._keyed_drivers.clear()
+        self._keyed_dirty.clear()
+        for task in drivers:
+            task.cancel()
+        if drivers:
+            await asyncio.gather(*drivers, return_exceptions=True)
         try:
             await self.executor.aclose()
         finally:
             self._inspector = None
             await self.store.aclose()
+
+    def _ensure_keyed_driver(self, job: Job[Any, Any], concurrency_key: str) -> None:
+        self._keyed_jobs[(job.name, job.digest)] = job
+        self._keyed_dirty.add(concurrency_key)
+        existing = self._keyed_drivers.get(concurrency_key)
+        if existing is not None and not existing.done():
+            return
+
+        async def drive_lane() -> None:
+            while not self._closing:
+                self._keyed_dirty.discard(concurrency_key)
+                active = await self.store.active_for_key(concurrency_key)
+                if active is None:
+                    if concurrency_key in self._keyed_dirty:
+                        continue
+                    self._keyed_drivers.pop(concurrency_key, None)
+                    return
+                target_job = self._keyed_jobs.get((active["job"], active["definition"]))
+                if target_job is None:
+                    self._keyed_drivers.pop(concurrency_key, None)
+                    return
+                active_id = str(active["id"])
+                try:
+                    generation = await self.store.claim(active_id)
+                    execution = _Execution(self, (active_id, generation), False)
+                    await execution.job(target_job, active_id)
+                except ClaimLost:
+                    # External cancellation or replacement promoted/moved this lane; check for successor.
+                    continue
+                except asyncio.CancelledError:
+                    if self._closing:
+                        with contextlib.suppress(KeyError, ValueError):
+                            await self.store.cancel(active_id)
+                        raise
+                    # Run-level cancellation (status=='cancelling' -> 'cancelled'); continue driving successor.
+                    continue
+
+        task = asyncio.create_task(drive_lane())
+        self._keyed_drivers[concurrency_key] = task
+
+        def cleanup(done: asyncio.Task[None]) -> None:
+            if self._keyed_drivers.get(concurrency_key) is done:
+                self._keyed_drivers.pop(concurrency_key, None)
+
+        task.add_done_callback(cleanup)
 
     def validate(self, job: Job[Any, Any], input: Any) -> Any:
         return encode(input, normalize(job.input))
@@ -200,6 +305,7 @@ class Runner:
         *,
         rerun_of: str | None = None,
         broker_queue: str | None = None,
+        delivery_options: dict[str, Any] | None = None,
         owner: tuple[str, int] | None = None,
         parent: str | None = None,
         node: str | None = None,
@@ -213,6 +319,7 @@ class Runner:
             root,
             rerun_of=rerun_of,
             broker_queue=broker_queue,
+            delivery_options=delivery_options,
             parent=parent,
             node=node,
             index=index,
@@ -293,8 +400,10 @@ class Runner:
         """Cancel a root run. Active workers are fenced on their next state write."""
         return await self.store.cancel(run_id)
 
-    async def inspect(self, run_id: str) -> dict[str, Any]:
-        row = await self._inspect_row(await self.store.get(run_id))
+    async def inspect(self, run_id: str, *, reconcile: bool = True) -> dict[str, Any]:
+        row = await self.store.get(run_id)
+        if reconcile:
+            row = await self._inspect_row(row)
         return {**row, "attempts": await self.store.attempts(run_id), "children": await self.store.children(run_id)}
 
     async def _inspect_row(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -323,6 +432,9 @@ class Runner:
         *,
         delivery_id: str | None = None,
         next_delivery_id: str | None = None,
+        on_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        broker_queue: str | None = None,
+        delivery_options: dict[str, Any] | None = None,
     ) -> Succeeded[OutT] | Failed | Parked | ObsoleteDelivery:
         """Drive a queued run until completion or its next wake time.
 
@@ -344,14 +456,30 @@ class Runner:
         else:
             claim = await self.store.claim_delivery(run_id, delivery_id)
             if isinstance(claim, PendingWake):
-                return Parked(claim.due)
+                return Parked(claim.due, claim.waiting_on)
             if isinstance(claim, ObsoleteDelivery):
                 return claim
             generation = claim
-        execution = _Execution(self, (run_id, generation), True)
+        execution = _Execution(
+            self,
+            (run_id, generation),
+            True,
+            on_publish=on_publish,
+            broker_queue=broker_queue or row.get("broker_queue"),
+            delivery_options=delivery_options,
+        )
         result = await execution.job(job, run_id)
         if isinstance(result, Parked) and delivery_id is not None and next_delivery_id is not None:
-            await self.store.park_delivery(run_id, delivery_id, next_delivery_id, result.due, execution.owner)
+            wake_now = await self.store.park_delivery(
+                run_id,
+                delivery_id,
+                next_delivery_id,
+                result.due,
+                execution.owner,
+                waiting_on=result.waiting_on,
+            )
+            if wake_now:
+                return Parked(due=None, waiting_on=())
         return result
 
     async def _direct(
@@ -419,6 +547,9 @@ class _Execution:
         *,
         parent: _Execution | None = None,
         boundary: str | None = None,
+        on_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        broker_queue: str | None = None,
+        delivery_options: dict[str, Any] | None = None,
     ) -> None:
         self.runner = runner
         self.store = runner.store
@@ -426,6 +557,11 @@ class _Execution:
         self.queued = queued
         # A settled child owns its failure state but shares the root claim, capacity and cancellation.
         self.boundary = owner[0] if boundary is None else boundary
+        self.on_publish: Callable[[dict[str, Any]], Awaitable[None]] | None = (
+            on_publish if parent is None else parent.on_publish
+        )
+        self.broker_queue: str | None = broker_queue if parent is None else parent.broker_queue
+        self.delivery_options: dict[str, Any] | None = delivery_options if parent is None else parent.delivery_options
         self.slots: asyncio.Semaphore = asyncio.Semaphore(runner.concurrency) if parent is None else parent.slots
         self.child_admissions: asyncio.Semaphore = (
             asyncio.Semaphore(runner.concurrency) if parent is None else parent.child_admissions
@@ -548,11 +684,13 @@ class _Execution:
         completed: set[str] = set()
         active: dict[asyncio.Future[Stored | None | Parked], _Node] = {}
         sleeping: list[tuple[float, int, _Node]] = []
+        waiting_targets: list[str] = []
+        waiting_dues: list[float] = []
         sleep_seq = 0
         timer: asyncio.Task[None] | None = None
 
         try:
-            while remaining or sleeping or active:
+            while remaining or sleeping or active or waiting_targets:
                 self.admitting()
                 while sleeping and sleeping[0][0] <= self.clock():
                     _, _, node = heapq.heappop(sleeping)
@@ -567,6 +705,10 @@ class _Execution:
                 remaining = still_waiting
 
                 if not active:
+                    if waiting_targets:
+                        dues = [*waiting_dues, *([sleeping[0][0]] if sleeping else [])]
+                        earliest_due = min(dues) if dues else None
+                        return Parked(due=earliest_due, waiting_on=tuple(dict.fromkeys(waiting_targets)))
                     if sleeping:
                         parked = await self.wait(sleeping[0][0], identity)
                         if parked is not None:
@@ -593,8 +735,13 @@ class _Execution:
                     node = active.pop(task)
                     outcome = task.result()
                     if isinstance(outcome, Parked):
-                        sleep_seq += 1
-                        heapq.heappush(sleeping, (outcome.due, sleep_seq, node))
+                        if outcome.waiting_on:
+                            waiting_targets.extend(outcome.waiting_on)
+                            if outcome.due is not None:
+                                waiting_dues.append(outcome.due)
+                        elif outcome.due is not None:
+                            sleep_seq += 1
+                            heapq.heappush(sleeping, (outcome.due, sleep_seq, node))
                     else:
                         completed.add(node.id)
                         if outcome is not None:
@@ -684,7 +831,9 @@ class _Execution:
     async def call_node(self, identity: str, node: _CallNode, env: Env) -> Stored | None | Parked:
         row = await self.begin(identity, node.id, 1)
         if row["status"] == "succeeded":
-            return None if node.returns == Ty.of(NoneType) else Stored(node.returns, row["output"])
+            return Stored(node.returns, row["output"])
+        if node.concurrency_key is not None:
+            return await self._keyed_call_node(identity, node, env)
         child = str(uuid5(NAMESPACE_URL, json.dumps([identity, node.id, 1])))
         if node.arg is None:
             encoded_arg = encode(None, normalize(None))
@@ -712,6 +861,118 @@ class _Execution:
             encoded = encode(outcome, node.returns)
         elif isinstance(outcome, Failed):
             raise await self.fail(identity, node.id, 1, f"child {child}, {outcome.node_id}: {outcome.reason}")
+        else:
+            encoded = encode(outcome.value, node.returns)
+        await self.put(
+            identity,
+            node.id,
+            1,
+            status="succeeded",
+            output=encoded,
+            outcome_type=encoded["type"],
+            preview=preview(encoded, self.runner.preview_bytes),
+            finished_at=self.clock(),
+        )
+        return Stored(node.returns, encoded)
+
+    async def _keyed_call_node(self, identity: str, node: _CallNode, env: Env) -> Stored | None | Parked:
+        if node.arg is None:
+            arg_val: Any = None
+            encoded_arg = encode(None, normalize(None))
+        else:
+            arg_stored = env[(node.arg._scope, node.arg._source)]
+            arg_val = decode(arg_stored.encoded, arg_stored.ty)
+            encoded_arg = encode(arg_val, normalize(node.job.input))
+
+        key_spec = node.concurrency_key
+        if isinstance(key_spec, str):
+            resolved_key = key_spec
+        elif isinstance(key_spec, Ref):
+            key_stored = env[(key_spec._scope, key_spec._source)]
+            resolved_key = decode(key_stored.encoded, key_stored.ty)
+        else:
+            assert callable(key_spec)
+            try:
+                resolved_key = key_spec() if node.job.input is None else key_spec(arg_val)
+            except Exception as exc:
+                raise await self.fail(identity, node.id, 1, f"{type(exc).__name__}: {exc}") from exc
+        if not isinstance(resolved_key, str) or not resolved_key.strip():
+            raise await self.fail(identity, node.id, 1, "concurrency_key must be a non-empty string")
+
+        root_row = await self.store.get(self.owner[0])
+        if root_row.get("concurrency_key") == resolved_key:
+            raise await self.fail(
+                identity,
+                node.id,
+                1,
+                f"deadlock: run on concurrency_key {resolved_key!r} cannot await a child on the same key",
+            )
+
+        merge_encoded = _build_coalesce(
+            node.coalesce,
+            node.job,
+            arg_val,
+            encoded_arg,
+            self.runner.validate,
+            wrap_errors=True,
+        )
+
+        if not self.queued:
+            self.runner._keyed_jobs[(node.job.name, node.job.digest)] = node.job
+
+        candidate_id = str(uuid5(NAMESPACE_URL, json.dumps([identity, node.id, 1])))
+        run_record = self.runner._build_run(
+            node.job,
+            candidate_id,
+            encoded_arg,
+            candidate_id,
+            broker_queue=self.broker_queue,
+            concurrency_key=resolved_key,
+            delivery_options=self.delivery_options,
+        )
+        try:
+            async with self.child_admissions:
+                self.admitting()
+                target, needs_publish = await self.store.enqueue_keyed_for_waiter(
+                    run_record,
+                    node.job.to_json(),
+                    graph=node.job._graph_dict(),
+                    owner=self.owner,
+                    waiter_run_id=identity,
+                    waiter_node_id=node.id,
+                    coalesce=merge_encoded,
+                )
+        except (_CoalesceError, DeadlockError) as exc:
+            raise await self.fail(identity, node.id, 1, str(exc)) from exc
+
+        target_id = str(target["id"])
+        if needs_publish:
+            if self.on_publish is not None:
+                await self.on_publish(target)
+            elif not self.queued:
+                self.runner._ensure_keyed_driver(node.job, resolved_key)
+        elif not self.queued:
+            self.runner._ensure_keyed_driver(node.job, resolved_key)
+
+        target = await self.store.get(target_id)
+        if target["status"] not in ("succeeded", "failed", "cancelled"):
+            if self.queued:
+                return Parked(due=None, waiting_on=(target_id,))
+            target = await self.store.wait_until_terminal(target_id)
+
+        output_ty = normalize(node.job.output)
+        if target["status"] == "succeeded":
+            result_val = decode(target["result"], output_ty) if node.job.output is not None else None
+            outcome: Succeeded[Any] | Failed = Succeeded(target_id, result_val)
+        elif target["status"] == "failed":
+            outcome = Failed(target_id, str(target.get("node_id") or "$unknown"), str(target.get("error") or ""))
+        else:
+            outcome = Failed(target_id, "$cancelled", "run was cancelled")
+
+        if node.settled:
+            encoded = encode(outcome, node.returns)
+        elif isinstance(outcome, Failed):
+            raise await self.fail(identity, node.id, 1, f"child {target_id}, {outcome.node_id}: {outcome.reason}")
         else:
             encoded = encode(outcome.value, node.returns)
         await self.put(
@@ -1049,16 +1310,19 @@ class _Execution:
         results: dict[int, T] = {}
         active: dict[asyncio.Future[T | Parked], int] = {}
         sleeping: list[tuple[float, int]] = []
+        waiting_targets: list[str] = []
+        waiting_dues: list[float] = []
+        waiting_count = 0
         next_item = 0
         timer: asyncio.Task[None] | None = None
         try:
-            while next_item < count or sleeping or active:
+            while next_item < count or sleeping or active or waiting_targets:
                 self.admitting()
                 while len(active) < drives:
                     if sleeping and sleeping[0][0] <= self.clock():
                         _, index = heapq.heappop(sleeping)
                         fresh = False
-                    elif next_item < count and len(active) + len(sleeping) < limit:
+                    elif next_item < count and len(active) + len(sleeping) + waiting_count < limit:
                         index = next_item
                         next_item += 1
                         fresh = True
@@ -1067,6 +1331,10 @@ class _Execution:
                     active[asyncio.ensure_future(drive(index, fresh))] = index
 
                 if not active:
+                    if waiting_targets:
+                        dues = [*waiting_dues, *([sleeping[0][0]] if sleeping else [])]
+                        earliest_due = min(dues) if dues else None
+                        return Parked(due=earliest_due, waiting_on=tuple(dict.fromkeys(waiting_targets)))
                     parked = await self.wait(sleeping[0][0], identity)
                     if parked is not None:
                         return parked
@@ -1090,7 +1358,13 @@ class _Execution:
                     index = active.pop(task)
                     outcome = task.result()
                     if isinstance(outcome, Parked):
-                        heapq.heappush(sleeping, (outcome.due, index))
+                        if outcome.waiting_on:
+                            waiting_targets.extend(outcome.waiting_on)
+                            if outcome.due is not None:
+                                waiting_dues.append(outcome.due)
+                            waiting_count += 1
+                        elif outcome.due is not None:
+                            heapq.heappush(sleeping, (outcome.due, index))
                     else:
                         results[index] = outcome
         finally:

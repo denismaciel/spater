@@ -5,6 +5,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use super::state::{Queue, Task, UniqueLock};
 use super::{nonempty, ts, MemoryRdb};
 use crate::base::{TaskMessage, TaskState};
+use crate::client::{merge_coalesced_message, CoalescePolicy, TaskInfo};
 use crate::rdb::{Error, Result};
 
 impl MemoryRdb {
@@ -71,6 +72,95 @@ impl MemoryRdb {
         let mut task = Task::new(msg, TaskState::Pending);
         task.pending_since = Some(Utc.timestamp_nanos(now_nanos));
         self.insert(task, ttl)
+    }
+
+    pub async fn enqueue_keyed(
+        &self,
+        msg: &TaskMessage,
+        concurrency_key: &str,
+        coalesce: Option<CoalescePolicy>,
+    ) -> Result<TaskInfo> {
+        let mut d = self.data();
+        let now = d.now();
+        if d.queues
+            .get(&msg.queue)
+            .is_some_and(|q| q.tasks.contains_key(&msg.id))
+        {
+            return Err(Error::TaskIdConflict);
+        }
+
+        if !d.has_active_owner(concurrency_key, None) {
+            let mut task = Task::new(msg, TaskState::Pending);
+            task.pending_since = Some(now);
+            task.concurrency_key = Some(concurrency_key.to_string());
+            task.queued_at = Some(now);
+            task.coalescable = false;
+            let info = task.info(now);
+            d.queues
+                .entry(msg.queue.clone())
+                .or_default()
+                .insert_task(task);
+            drop(d);
+            self.wake();
+            return Ok(info);
+        }
+
+        // Find the trailing queued task for this key across all queues.
+        let mut tail: Option<(DateTime<Utc>, String, String)> = None;
+        for (qname, q) in &d.queues {
+            for (queued_at, id) in &q.queued {
+                let Some(t) = q.tasks.get(id) else {
+                    continue;
+                };
+                if t.concurrency_key.as_deref() != Some(concurrency_key) {
+                    continue;
+                }
+                let candidate = (*queued_at, id.clone(), qname.clone());
+                if tail
+                    .as_ref()
+                    .is_none_or(|best| (candidate.0, &candidate.1) > (best.0, &best.1))
+                {
+                    tail = Some(candidate);
+                }
+            }
+        }
+
+        let floor_queued_at = tail.as_ref().map(|(ts, _, _)| *ts);
+        let coalescable = coalesce.is_some();
+
+        if let (Some(policy), Some((_, tail_id, tail_queue))) = (coalesce, tail) {
+            let matches_tail = d
+                .queues
+                .get(&tail_queue)
+                .and_then(|q| q.tasks.get(&tail_id))
+                .is_some_and(|t| {
+                    t.coalescable && tail_queue == msg.queue && t.msg.r#type == msg.r#type
+                });
+            if matches_tail {
+                let q = d.queues.get_mut(&tail_queue).expect("tail queue exists");
+                let info = q.transition(&tail_id, |t| {
+                    t.msg = merge_coalesced_message(&t.msg, msg, policy);
+                    t.coalesced_count += 1;
+                    Ok(t.info(now))
+                })?;
+                return Ok(info);
+            }
+        }
+
+        let queued_at = match floor_queued_at {
+            Some(prev) if now <= prev => prev + chrono::Duration::microseconds(1),
+            _ => now,
+        };
+        let mut task = Task::new(msg, TaskState::Queued);
+        task.concurrency_key = Some(concurrency_key.to_string());
+        task.queued_at = Some(queued_at);
+        task.coalescable = coalescable;
+        let info = task.info(now);
+        d.queues
+            .entry(msg.queue.clone())
+            .or_default()
+            .insert_task(task);
+        Ok(info)
     }
 
     pub async fn schedule(&self, msg: &TaskMessage, process_at_unix: i64) -> Result<()> {

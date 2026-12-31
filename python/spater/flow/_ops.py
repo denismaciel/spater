@@ -19,8 +19,8 @@ from typing import Any, TextIO
 from spater.app import Asynq
 from spater.errors import QueueNotFoundError, TaskNotFoundError
 
-from ._nodes import FlowError, Job
-from ._run_queue import FlowQueue, _Delivery
+from ._nodes import _UNSET, FlowError, Job, _UnsetType
+from ._run_queue import FlowQueue, _collect_jobs, _Delivery
 from ._run_store import Record
 from ._run_values import RunValueError, _Codec, decode, preview
 from ._types import ListOf, SuccessOf, Ty, normalize, resolve
@@ -322,6 +322,9 @@ class Operations:
         self.jobs = {job.name: job for job in jobs}
         if len(self.jobs) != len(jobs):
             raise ValueError("workflow registry contains duplicate names")
+        self._all_jobs = dict(self.jobs)
+        for nested in _collect_jobs(jobs).values():
+            self._all_jobs.setdefault(nested.name, nested)
         self._queue_name = queue
         self._queues = dict(queues) if queues is not None else {}
         self._owns_queue = flow_queue is None
@@ -418,7 +421,7 @@ class Operations:
         delivery = self.queue._task.codec.decode(info.payload)
         if not isinstance(delivery, _Delivery) or id != delivery.run_id:
             return None
-        job = self.jobs.get(delivery.job)
+        job = self._all_jobs.get(delivery.job)
         if job is None or job.version != delivery.version[:12]:
             raise ApiError(409, "Waiting for a worker with the submitted definition version")
         submitted = delivery.submitted_at
@@ -489,13 +492,15 @@ class Operations:
         rows, total = await self.store.run_page(offset=offset, limit=limit, status=status, **params)
         return {"items": [_summary(r) for r in rows], "total": total}
 
-    def _job(self, name: str) -> Job[Any, Any]:
-        if name not in self.jobs:
+    def _job(self, name: str, *, include_nested: bool = False) -> Job[Any, Any]:
+        registry = self._all_jobs if include_nested else self.jobs
+        if name not in registry:
             raise ApiError(404, f"Workflow {name!r} is not registered")
-        return self.jobs[name]
+        return registry[name]
 
     async def _workflow(self, name: str, latest: Record | None, *, detail: bool) -> Record:
-        job = self.jobs.get(name)
+        top_level = self.jobs.get(name)
+        job = top_level or self._all_jobs.get(name)
         reason = None
         if job is None:
             if latest is None:
@@ -503,6 +508,10 @@ class Operations:
             definition = json.loads(await self.store.definition(latest["definition"]))
             reason = "This historical workflow is no longer registered."
             launchable, version = False, latest["definition"][:12]
+        elif top_level is None:
+            definition, version = job.to_dict(), job.version
+            launchable = False
+            reason = "This sub-workflow is invoked by a parent workflow."
         else:
             definition, version = job.to_dict(), job.version
             launchable = True
@@ -557,7 +566,7 @@ class Operations:
         except (TypeError, ValueError, OverflowError) as exc:
             raise ApiError(422, f"Invalid input for {job.name}: {exc}") from exc
 
-    async def launch(self, name: str, input: Any, *, concurrency_key: str | None = None) -> Record:
+    async def launch(self, name: str, input: Any, *, concurrency_key: str | None | _UnsetType = _UNSET) -> Record:
         job = self._job(name)
         return await self._enqueue(job, self._validate_input(job, input), concurrency_key=concurrency_key)
 
@@ -569,17 +578,19 @@ class Operations:
             if pending is None:
                 raise ApiError(404, f"Run {id!r} was not found") from None
             raise ApiError(409, "Wait for the initial delivery to be admitted before rerunning") from None
-        job = self._job(row["job"])
-        concurrency_key = row.get("concurrency_key")
+        job = self._job(row["job"], include_nested=True)
+        prior_key = row.get("concurrency_key")
         if input is not _SAVED_INPUT:
-            return await self._enqueue(
-                job, self._validate_input(job, input), rerun_of=id, concurrency_key=concurrency_key
+            validated = self._validate_input(job, input)
+            rerun_key: str | None | _UnsetType = (
+                _UNSET if callable(job.concurrency_key) and prior_key is not None else prior_key
             )
+            return await self._enqueue(job, validated, rerun_of=id, concurrency_key=rerun_key)
         try:
             value = decode(row["input"], normalize(job.input))
         except ValueError as exc:
             raise ApiError(422, f"Stored input is incompatible with the registered definition: {exc}") from exc
-        return await self._enqueue(job, value, rerun_of=id, concurrency_key=concurrency_key)
+        return await self._enqueue(job, value, rerun_of=id, concurrency_key=prior_key)
 
     async def cancel(self, id: str) -> Record:
         try:
@@ -592,7 +603,10 @@ class Operations:
             await self.queue.cancel(id, queue=queue_name)
             return {"run": {**pending["run"], "status": "cancelled"}}
         queue_name = row.get("broker_queue") or self._queue_for(row["job"])
-        await self.queue.cancel(id, queue=queue_name)
+        try:
+            await self.queue.cancel(id, queue=queue_name)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
         updated = await self.store.get(id)
         return {"run": _summary(updated)}
 
@@ -601,10 +615,15 @@ class Operations:
         job: Job[Any, Any],
         value: Any,
         rerun_of: str | None = None,
-        concurrency_key: str | None = None,
+        concurrency_key: str | None | _UnsetType = _UNSET,
     ) -> Record:
-        if concurrency_key is not None and (not isinstance(concurrency_key, str) or not concurrency_key.strip()):
+        if (
+            not isinstance(concurrency_key, _UnsetType)
+            and concurrency_key is not None
+            and (not isinstance(concurrency_key, str) or not concurrency_key.strip())
+        ):
             raise ApiError(400, "concurrency_key must be a non-empty string")
+        resolved_coalesce: None | _UnsetType = None if rerun_of is not None else _UNSET
         try:
             run_id = await self.queue._enqueue(
                 job,
@@ -612,10 +631,11 @@ class Operations:
                 queue=self._queue_for(job.name),
                 rerun_of=rerun_of,
                 concurrency_key=concurrency_key,
+                coalesce=resolved_coalesce,
             )
         except FlowError as exc:
             raise ApiError(409, str(exc)) from exc
-        except RunValueError as exc:
+        except (RunValueError, ValueError) as exc:
             raise ApiError(422, str(exc)) from exc
         return {"run_id": run_id}
 

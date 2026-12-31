@@ -16,12 +16,19 @@ impl MemoryRdb {
         if !q.tasks.get(&msg.id).is_some_and(|t| t.is_active(None)) {
             return Err(Error::NotFound);
         }
+        let mut key: Option<String> = None;
         if let Some(t) = q.remove_task(&msg.id) {
             if t.has_unique_lock {
                 release_unique_lock(&mut d.unique_locks, &t.msg.unique_key, &t.msg.id);
             }
+            key = t.concurrency_key;
         }
         q.record_stats(now, 1, 0);
+        let woke = key.as_deref().is_some_and(|k| d.promote_next_keyed(k));
+        drop(guard);
+        if woke {
+            self.wake();
+        }
         Ok(())
     }
 
@@ -30,7 +37,7 @@ impl MemoryRdb {
         let now = guard.now();
         let d = &mut *guard;
         let q = d.queues.get_mut(&msg.queue).ok_or(Error::NotFound)?;
-        q.transition(&msg.id, |t| {
+        let key = q.transition(&msg.id, |t| {
             if !t.is_active(None) {
                 return Err(Error::NotFound);
             }
@@ -44,9 +51,14 @@ impl MemoryRdb {
             t.lease_expires_at = None;
             t.expires_at = Some(ts(now.timestamp() + completed_msg.retention));
             t.msg = completed_msg;
-            Ok(())
+            Ok(t.concurrency_key.clone())
         })?;
         q.record_stats(now, 1, 0);
+        let woke = key.as_deref().is_some_and(|k| d.promote_next_keyed(k));
+        drop(guard);
+        if woke {
+            self.wake();
+        }
         Ok(())
     }
 
@@ -114,7 +126,7 @@ impl MemoryRdb {
         let mut d = self.data();
         let now = d.now();
         let q = d.queues.get_mut(&msg.queue).ok_or(Error::NotFound)?;
-        q.transition(&msg.id, |t| {
+        let key = q.transition(&msg.id, |t| {
             if !t.is_active(lease_cutoff) {
                 return Err(Error::NotFound);
             }
@@ -125,9 +137,15 @@ impl MemoryRdb {
             t.msg = modified;
             t.archived_at = Some(now);
             t.lease_expires_at = None;
-            Ok(())
+            t.coalescable = false;
+            Ok(t.concurrency_key.clone())
         })?;
         q.record_stats(now, 1, 1);
+        let woke = key.as_deref().is_some_and(|k| d.promote_next_keyed(k));
+        drop(d);
+        if woke {
+            self.wake();
+        }
         Ok(())
     }
 

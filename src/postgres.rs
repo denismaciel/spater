@@ -142,6 +142,8 @@ fn build_statement(
         state,
         next_process_at: process_at.or(pending_since),
         result: None,
+        concurrency_key: None,
+        coalesced_count: 0,
     };
     PgEnqueueStatement {
         sql,
@@ -168,6 +170,11 @@ pub fn enqueue_statement(
             "unique tasks cannot be enqueued via enqueue_statement; use deterministic task_id + on_conflict_do_nothing or Client::enqueue".into(),
         ));
     }
+    if opts.concurrency_key.is_some() || opts.coalesce.is_some() {
+        return Err(client::Error::InvalidArgument(
+            "keyed tasks cannot be enqueued via enqueue_statement; use Client::enqueue".into(),
+        ));
+    }
     let msg = client::build_message(task_type, payload, opts)?;
     Ok(build_statement(
         msg,
@@ -187,6 +194,11 @@ pub fn enqueue_statement_owned(
     if opts.unique_ttl.is_some() {
         return Err(client::Error::InvalidArgument(
             "unique tasks cannot be enqueued via enqueue_statement; use deterministic task_id + on_conflict_do_nothing or Client::enqueue".into(),
+        ));
+    }
+    if opts.concurrency_key.is_some() || opts.coalesce.is_some() {
+        return Err(client::Error::InvalidArgument(
+            "keyed tasks cannot be enqueued via enqueue_statement; use Client::enqueue".into(),
         ));
     }
     let req_process_at = opts.process_at;

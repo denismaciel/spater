@@ -63,7 +63,17 @@ _TD = TypeVar("_TD", bound="TaskDef[Any, Any]")
 Middleware = Callable[[TaskContext, Callable[[TaskContext], Awaitable[Any]]], Awaitable[Any]]
 Lifespan = Callable[["Asynq"], contextlib.AbstractAsyncContextManager[Any]]
 
-_ENQUEUE_OPTIONS = ("queue", "max_retry", "timeout", "deadline", "unique", "retention", "group")
+_ENQUEUE_OPTIONS = (
+    "queue",
+    "max_retry",
+    "timeout",
+    "deadline",
+    "unique",
+    "retention",
+    "group",
+    "concurrency_key",
+    "coalesce",
+)
 
 
 class TaskFailed(AsynqError):
@@ -119,6 +129,37 @@ class TaskDef(Generic[PayloadT_contra, ResultT]):
             self.codec = codec_for(hints.get(self._payload_param))
         ret = hints.get("return")
         self._result_codec: Codec = RawCodec() if ret is bytes else (codec_for(ret) if ret else JsonCodec())
+        self._validate_default_concurrency()
+
+    def _validate_default_concurrency(self) -> None:
+        key = self.options.get("concurrency_key")
+        coalesce = self.options.get("coalesce")
+        if key is not None:
+            if isinstance(key, str):
+                if not key.strip():
+                    raise ValueError("concurrency_key must be a non-empty string")
+            elif not callable(key) or isinstance(key, type) or is_async_callable(key):
+                raise TypeError("concurrency_key must be a non-empty string or synchronous callable")
+            else:
+                expected_arity = 0 if self._payload_param is None else 1
+                params = [
+                    p
+                    for p in inspect.signature(key).parameters.values()
+                    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                ]
+                required = [p for p in params if p.default is p.empty]
+                has_varargs = any(p.kind is p.VAR_POSITIONAL for p in inspect.signature(key).parameters.values())
+                if len(required) > expected_arity or (not has_varargs and len(params) < expected_arity):
+                    raise TypeError(f"concurrency_key callable must accept {expected_arity} positional argument(s)")
+            if self.options.get("group") is not None:
+                raise ValueError("concurrency_key cannot be combined with group")
+            if self.options.get("unique") is not None:
+                raise ValueError("concurrency_key cannot be combined with unique")
+        if coalesce is not None:
+            if key is None:
+                raise ValueError("coalesce requires concurrency_key")
+            if coalesce not in ("keep_latest", "keep_first"):
+                raise ValueError("coalesce must be 'keep_latest' or 'keep_first'")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
@@ -131,6 +172,24 @@ class TaskDef(Generic[PayloadT_contra, ResultT]):
     def message(self, payload: Any = None, **options: Any) -> tuple[bytes, dict[str, Any]]:
         data = self.codec.encode(payload) if self._payload_param or payload is not None else b""
         opts = {**self.options, **options}
+        explicit_key = "concurrency_key" in options
+        key = opts.get("concurrency_key")
+        if key is None:
+            opts.pop("concurrency_key", None)
+            if "coalesce" not in options:
+                opts.pop("coalesce", None)
+        elif explicit_key:
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("concurrency_key must be a non-empty string")
+        elif callable(key):
+            resolved = key() if self._payload_param is None else key(payload)
+            if not isinstance(resolved, str) or not resolved.strip():
+                raise ValueError("concurrency_key must be a non-empty string")
+            opts["concurrency_key"] = resolved
+        elif not isinstance(key, str) or not key.strip():
+            raise ValueError("concurrency_key must be a non-empty string")
+        if opts.get("coalesce") is None:
+            opts.pop("coalesce", None)
         headers = dict(opts.pop("headers", None) or {})
         if self.codec.content_type and CONTENT_TYPE not in headers:
             headers[CONTENT_TYPE] = self.codec.content_type

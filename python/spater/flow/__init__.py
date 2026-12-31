@@ -17,6 +17,7 @@ Runner executes a job directly; FlowQueue dispatches whole jobs through a Spater
 """
 
 from spater.context import Context
+from spater.options import CoalescePolicy
 
 from ._executor import LocalExecutor, StepCall, StepErrorHandler, StepExecutor, StepMiddleware, StepNext
 from ._graph import Graph, GraphEdge, GraphNode
@@ -41,6 +42,7 @@ from ._types import Failed, Succeeded
 __all__ = [
     "ApiError",
     "Builder",
+    "CoalescePolicy",
     "Context",
     "DuplicatePolicy",
     "Failed",

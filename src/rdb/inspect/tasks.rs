@@ -70,6 +70,8 @@ impl RedisRdb {
                 .then(|| timestamp_from_unix(process_at))
                 .transpose()?,
             result: opt_bytes(result)?,
+            concurrency_key: None,
+            coalesced_count: 0,
         })
     }
 
@@ -117,6 +119,8 @@ impl RedisRdb {
                         state,
                         next_process_at: pending_next,
                         result: opt_bytes(r)?,
+                        concurrency_key: None,
+                        coalesced_count: 0,
                     });
                 }
                 out.reverse();
@@ -137,6 +141,10 @@ impl RedisRdb {
                             ));
                         }
                     },
+                    TaskState::Queued => {
+                        self.check_queue(qname).await?;
+                        return Err(Error::FailedPrecondition("unsupported state queued".into()));
+                    }
                     _ => unreachable!(),
                 };
                 let (start, stop) = range(page, size);
@@ -169,6 +177,8 @@ impl RedisRdb {
                         state,
                         next_process_at: next,
                         result: opt_bytes(r)?,
+                        concurrency_key: None,
+                        coalesced_count: 0,
                     });
                 }
                 Ok(out)

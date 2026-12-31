@@ -399,7 +399,7 @@ async def test_park_racing_same_task_redelivery_has_one_owner(url: str, reclaim_
         assert claimed > first and isinstance(parked, ClaimLost)
         assert await store.claim_delivery("root", "next") == ObsoleteDelivery()
     else:
-        assert claimed == PendingWake(42) and parked is None
+        assert claimed == PendingWake(42) and parked is False
         assert isinstance(await store.claim_delivery("root", "next"), int)
 
 
@@ -458,7 +458,7 @@ async def test_enqueue_keyed_fifo_coalesce_and_promotion(url: str) -> None:
         r1, pub1 = await store.enqueue_keyed(keyed_run("r1", "ws:1", index=1, started_at=10.0), DEFINITION)
         assert r1["status"] == "running" and pub1 is True
         assert r1["delivery"] == {"expected": "r1", "pending_publish": True, "timeout": 300, "max_retry": 2}
-        assert "delivery_options" not in r1
+        assert r1["delivery_options"] == {"timeout": 300, "max_retry": 2}
 
         # Non-coalescing queued run stays isolated and keeps strictly monotonic FIFO timestamps.
         r2, pub2 = await store.enqueue_keyed(keyed_run("r2", "ws:1", index=2, started_at=10.0), DEFINITION)
@@ -598,3 +598,99 @@ async def test_postgres_keyed_concurrency_races_and_upgrade(pg_url: str) -> None
         assert sorted(observed_items) == sorted([*queued["input"]["value"], 10, 11])
     finally:
         await asyncio.gather(*(s.aclose() for s in stores))
+
+
+async def test_waiter_registration_idempotency_park_race_and_cleanup(url: str) -> None:
+    store = open_store(url)
+    try:
+        # Active target holds lane; parent creates coalescing follower via enqueue_keyed_for_waiter.
+        await store.enqueue_keyed(keyed_run("active", "lane:w", index=1, started_at=1.0), DEFINITION)
+        await store.create(run("parent"), DEFINITION)
+        parent_gen = await store.claim_delivery("parent", "parent")
+        assert isinstance(parent_gen, int)
+
+        merge_calls = 0
+
+        def merge(existing: dict[str, Any]) -> dict[str, Any]:
+            nonlocal merge_calls
+            merge_calls += 1
+            return {"value": [*existing["value"], 2]}
+
+        target1, pub1 = await store.enqueue_keyed_for_waiter(
+            keyed_run("child-a", "lane:w", index=2, started_at=2.0),
+            DEFINITION,
+            owner=("parent", parent_gen),
+            waiter_run_id="parent",
+            waiter_node_id="call_child",
+            coalesce=merge,
+        )
+        assert target1["id"] == "child-a" and pub1 is False and merge_calls == 0
+
+        # Replaying the exact same waiter node (e.g., crash recovery) is idempotent and does NOT re-coalesce!
+        target2, pub2 = await store.enqueue_keyed_for_waiter(
+            keyed_run("child-b", "lane:w", index=99, started_at=3.0),
+            DEFINITION,
+            owner=("parent", parent_gen),
+            waiter_run_id="parent",
+            waiter_node_id="call_child",
+            coalesce=merge,
+        )
+        assert target2["id"] == "child-a" and pub2 is False and merge_calls == 0
+        assert await store.waiters_for_target("child-a") == ["parent"]
+
+        # Parking while target is still queued returns wake_now=False and records waiting_on.
+        wake_now = await store.park_delivery(
+            "parent", "parent", "wake-1", None, ("parent", parent_gen), waiting_on=("child-a",)
+        )
+        assert wake_now is False
+        watch = await store.delivery_watch("parent")
+        assert watch is not None and watch.waiting_on == ("child-a",) and watch.due is None
+
+        # wake_waiter refuses to wake before the target reaches a terminal state.
+        assert await store.wake_waiter("parent", "child-a") is None
+
+        # Complete active -> promotes child-a -> complete child-a.
+        active_gen = await store.claim("active")
+        await store.update("active", {"status": "succeeded", "finished_at": 4.0}, ("active", active_gen))
+        child_gen = await store.claim("child-a")
+        await store.update("child-a", {"status": "succeeded", "finished_at": 5.0}, ("child-a", child_gen))
+
+        # Now waking the parked parent clears waiting_on and marks pending_publish=True.
+        woken = await store.wake_waiter("parent", "child-a")
+        assert woken is not None and woken["delivery"] == {"expected": "wake-1", "pending_publish": True}
+
+        # Now if parent tries to park on already-terminal child-a, park_delivery returns wake_now=True immediately!
+        parent_gen2 = await store.claim_delivery("parent", "wake-1")
+        assert isinstance(parent_gen2, int)
+        wake_now2 = await store.park_delivery(
+            "parent", "wake-1", "wake-2", None, ("parent", parent_gen2), waiting_on=("child-a",)
+        )
+        assert wake_now2 is True
+        assert (await store.get("parent"))["delivery"] == {
+            "expected": "wake-2",
+            "previous": "wake-1",
+            "pending_publish": True,
+        }
+
+        # Cancelling parent cleans up all its waiter rows cleanly.
+        await store.cancel("parent")
+        assert await store.waiters_for_target("child-a") == []
+    finally:
+        await store.aclose()
+
+
+async def test_postgres_flow_waiters_table_auto_upgrade(pg_url: str) -> None:
+    import psycopg
+
+    bootstrap = open_store(pg_url)
+    await bootstrap.create(run("legacy"), DEFINITION)
+    await bootstrap.aclose()
+
+    with psycopg.connect(pg_url) as conn:
+        conn.execute("DROP TABLE IF EXISTS flow_waiters")
+
+    upgraded = open_store(pg_url)
+    try:
+        assert await upgraded.waiters_for_target("missing") == []
+    finally:
+        await upgraded.aclose()
