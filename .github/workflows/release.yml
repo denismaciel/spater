@@ -57,8 +57,8 @@ jobs:
         include:
           - { os: ubuntu-latest, arch: x86_64 }
           - { os: ubuntu-24.04-arm, arch: aarch64 }
-          - { os: macos-15-intel, arch: x86_64, deployment: "10.12" }
-          - { os: macos-15, arch: arm64, deployment: "11.0" }
+          - { os: macos-15-intel, arch: x86_64, deployment: "10.12", target: "x86_64-apple-darwin" }
+          - { os: macos-15-intel, arch: arm64, deployment: "11.0", target: "aarch64-apple-darwin" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -72,7 +72,8 @@ jobs:
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_SKIP: "*-musllinux_aarch64"
-          CIBW_ENVIRONMENT_MACOS: 'PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS="2" MACOSX_DEPLOYMENT_TARGET="${{ matrix.deployment }}"'
+          CIBW_BEFORE_ALL_MACOS: 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0 && "$HOME/.cargo/bin/rustup" target add ${{ matrix.target }}'
+          CIBW_ENVIRONMENT_MACOS: 'PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS="2" CARGO_BUILD_TARGET="${{ matrix.target }}" MACOSX_DEPLOYMENT_TARGET="${{ matrix.deployment }}"'
         run: uv tool run --from cibuildwheel==4.3.5 --with uv==0.12.4 cibuildwheel --output-dir dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
