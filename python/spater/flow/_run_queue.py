@@ -200,7 +200,7 @@ class FlowQueue:
             middleware=middleware,
             on_error=on_error,
             pool_size=pool_size,
-            inspector=app.inspector,
+            inspector=lambda: app.inspector,
         )
         self._task = app.task("spater.flow.deliver", timeout=timeout, max_retry=delivery_max_retry)(self._deliver)
         app._worker_maintenance.append(self._reconcile)
